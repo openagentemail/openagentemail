@@ -914,6 +914,103 @@ describe('Issue #114: read-only API token scopes', () => {
     });
   });
 
+  describe('Route authorization: scoped send history', () => {
+    async function send(token: string, from: string) {
+      const res = await app.request('/v1/send', {
+        method: 'POST',
+        headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+        body: JSON.stringify({ from, to: 'out@example.net', subject: 'History', text: 'Test' }),
+      });
+      expect(res.status).toBe(200);
+      const { id } = (await res.json()) as { id: string };
+      expect(id).toMatch(/^snd_/);
+      return id;
+    }
+
+    test('messages:send only exposes history for the token’s own address', async () => {
+      const sender = createIdentity({ localpart: 'history-sender', scopes: ['messages:send'] })!;
+      const other = createIdentity({ localpart: 'history-other' })!;
+      const headers = { authorization: `Bearer ${sender.token}` };
+      const from = sender.identity.address;
+      const id = await send(sender.token, from);
+      const otherId = await send(adminKey, other.identity.address);
+
+      const list = await app.request('/v1/send/history', { headers });
+      expect(list.status).toBe(200);
+      expect(await list.json()).toMatchObject({ items: [{ id, from }] });
+
+      const detail = await app.request(`/v1/send/history/${id}`, { headers });
+      expect(detail.status).toBe(200);
+      expect(await detail.json()).toMatchObject({ id, from });
+
+      for (const path of [
+        `/v1/send/history?address=${encodeURIComponent(other.identity.address)}`,
+        `/v1/send/history/${otherId}`,
+      ]) {
+        const denied = await app.request(path, { headers });
+        expect(denied.status).toBe(403);
+        expect(await denied.json()).toEqual({ error: 'forbidden: token is scoped to another address' });
+      }
+
+      const inbox = await app.request('/v1/messages', { headers });
+      expect(inbox.status).toBe(403);
+      expect(await inbox.json()).toEqual({ error: 'forbidden: insufficient_scope' });
+    });
+
+    test('read:messages plus messages:send permits own history', async () => {
+      const sender = createIdentity({
+        localpart: 'history-combined',
+        scopes: ['read:messages', 'messages:send'],
+      })!;
+      const res = await app.request('/v1/send/history', {
+        headers: { authorization: `Bearer ${sender.token}` },
+      });
+      expect(res.status).toBe(200);
+    });
+
+    test('scoped parent sending as its child cannot read the child history', async () => {
+      const parent = createIdentity({
+        localpart: 'history-parent',
+        scopes: ['identities:create', 'messages:send'],
+      })!;
+      const child = createIdentity({
+        localpart: 'history-parent-child',
+        parentIdentity: parent.identity.address,
+        scopes: ['messages:send'],
+      })!;
+      const headers = { authorization: 'Bearer ' + parent.token };
+      const childId = await send(parent.token, child.identity.address);
+      const ownId = await send(parent.token, parent.identity.address);
+
+      const list = await app.request('/v1/send/history', { headers });
+      expect(list.status).toBe(200);
+      const page = (await list.json()) as { items: { id: string; from: string }[] };
+      expect(page.items.map((row) => row.id)).toContain(ownId);
+      expect(page.items.some((row) => row.id === childId)).toBe(false);
+      expect(page.items.every((row) => row.from === parent.identity.address)).toBe(true);
+
+      const byChild = await app.request(
+        '/v1/send/history?address=' + encodeURIComponent(child.identity.address),
+        { headers },
+      );
+      expect(byChild.status).toBe(403);
+      const childDetail = await app.request('/v1/send/history/' + childId, { headers });
+      expect(childDetail.status).toBe(403);
+      expect(await childDetail.json()).toEqual({ error: 'forbidden: token is scoped to another address' });
+    });
+
+    test('empty scopes deny both history endpoints', async () => {
+      const sender = createIdentity({ localpart: 'history-empty', scopes: [] })!;
+      for (const path of ['/v1/send/history', '/v1/send/history/snd_test']) {
+        const res = await app.request(path, {
+          headers: { authorization: `Bearer ${sender.token}` },
+        });
+        expect(res.status).toBe(403);
+        expect(await res.json()).toEqual({ error: 'forbidden: insufficient_scope' });
+      }
+    });
+  });
+
   describe('UI session bypass prevention', () => {
     test('resolveUiSessionToken and resolveUiSessionTokenByHash reject scoped tokens', () => {
       const scopedUser = createIdentity({

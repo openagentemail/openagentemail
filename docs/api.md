@@ -78,6 +78,8 @@ Same localpart may exist on different configured domains (no cross-domain `409 l
 
 ## Send API (`POST /v1/send`)
 
+受限身份票需有 `messages:send` 才能发信和查询发送历史。`GET /v1/send/history` 和 `GET /v1/send/history/:id` 只允许查看本身份地址发出的邮件记录，查看其他地址的记录返回 403。
+
 `{from,to,subject,text,html?,autoReply?,inReplyTo?,references?}`。`autoReply` 只能是布尔。仅 `true` 让服务端写 `Auto-Submitted: auto-replied`；`false` 与省略不写该头，也不读、不写下面的冷却表。body 仍是 strict，幂等键不进 JSON。
 
 | 字段 | 必填 | 说明 |
