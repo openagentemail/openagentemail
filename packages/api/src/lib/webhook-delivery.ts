@@ -2189,7 +2189,10 @@ class WebhookDeliveryQueue {
           reason: storeCorrupt ? 'store_corrupt' : 'execute_error',
         });
       } catch (logErr) {
-        console.error('[webhooks] failed to write executeJob dead letter:', logErr);
+        console.error(
+          '[webhooks] failed to write executeJob dead letter:',
+          describeFailureStack(logErr),
+        );
       }
     }
   }

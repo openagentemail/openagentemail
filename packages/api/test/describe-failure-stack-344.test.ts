@@ -4,7 +4,7 @@
  */
 import { afterAll, describe, expect, test, spyOn } from 'bun:test';
 import * as fs from 'node:fs';
-import { readFileSync, readdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { readFileSync, readdirSync, mkdtempSync, rmSync, writeFileSync, mkdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
@@ -23,6 +23,8 @@ process.env.IMAP_USER = 'agent@test.example';
 process.env.IMAP_PASS = 'imap-secret';
 process.env.SMTP_USER = 'agent@test.example';
 process.env.SMTP_PASS = 'smtp-secret';
+process.env.TASK_SIGNING_SECRET = '01234567890123456789012345678901';
+process.env.WEBHOOK_SIGNING_SECRET = '01234567890123456789012345678901';
 const DATA_DIR_344 = mkdtempSync(join(tmpdir(), 'oae-344-'));
 process.env.DATA_DIR = DATA_DIR_344;
 
@@ -384,6 +386,68 @@ describe('describeFailureStack · #344', () => {
       writeSpy.mockRestore();
       appendSpy.mockRestore();
     }
+  });
+
+  // ⑧b R3：webhook-delivery 672（盘文本+err）与 2191（dead letter）载荷断言
+  test('⑧b R3：corrupt-log 盘文本脱敏 + dead-letter 走 describeFailureStack', async () => {
+    const src = readFileSync(
+      join(import.meta.dir, '../src/lib/webhook-delivery.ts'),
+      'utf8',
+    );
+    // 接线：672 盘文本脱敏 + err 入口；2191 logErr 入口
+    expect(src).toMatch(
+      /corrupted delivery log line \$\{i \+ 1\} skipped:[\s\S]*?escapeLine\(redactSecrets\(line\.slice\(0, 100\)\)\)[\s\S]*?describeFailureStack\(err\)/,
+    );
+    expect(src).toMatch(
+      /failed to write executeJob dead letter:',\s*\n\s*describeFailureStack\(logErr\)/,
+    );
+
+    const { config } = await import('../src/lib/config.ts');
+    const secret = config.smtp.pass;
+    const {
+      readAllDeliveryLogRowsFromDisk,
+      resetDeliveryLogIndexForTests,
+    } = await import('../src/lib/webhook-delivery.ts');
+
+    // —— 672：盘上行含配置口令 ⇒ 日志第二参不得含口令 ——
+    mkdirSync(config.dataDir, { recursive: true, mode: 0o700 });
+    const logPath = join(config.dataDir, 'webhook-deliveries.jsonl');
+    writeFileSync(logPath, `not-json leak=${secret} tail\n`, 'utf8');
+    resetDeliveryLogIndexForTests();
+    const corruptErrors: unknown[][] = [];
+    const corruptSpy = spyOn(console, 'error').mockImplementation((...args: unknown[]) => {
+      corruptErrors.push(args);
+    });
+    try {
+      readAllDeliveryLogRowsFromDisk();
+      const hit = corruptErrors.find(
+        (a) =>
+          typeof a[0] === 'string' &&
+          String(a[0]).includes('corrupted delivery log line') &&
+          String(a[0]).includes('skipped'),
+      );
+      expect(hit).toBeTruthy();
+      const diskPart = String(hit![1] ?? '');
+      const errPart = String(hit![2] ?? '');
+      expect(diskPart).not.toContain(secret);
+      expect(diskPart).toContain('[redacted]');
+      expect(diskPart.length).toBeLessThanOrEqual(100 * 6 + 20); // 有界切片 + 转义膨胀余量
+      // err 面：有界 + 脱敏入口（SyntaxError stack 多行）
+      expect(errPart.length).toBeLessThanOrEqual(DESCRIBE_FAILURE_STACK_MAX);
+      expect(errPart).toContain('\n');
+      expect(errPart).not.toMatch(/,\s*err\s*$/);
+    } finally {
+      corruptSpy.mockRestore();
+    }
+
+    // —— 2191：源码钉 describeFailureStack(logErr)；载荷与入口同形态 ——
+    const boom = new Error(`dead-letter ${secret}`);
+    boom.stack = `Error: dead-letter ${secret}\n    at writeSync (/fs.ts:1:1)\n    at append`;
+    const deadPayload = describeFailureStack(boom);
+    expect(deadPayload).not.toContain(secret);
+    expect(deadPayload).toContain('[redacted]');
+    expect(deadPayload).toContain('\n');
+    expect(deadPayload.length).toBeLessThanOrEqual(DESCRIBE_FAILURE_STACK_MAX);
   });
 
   // ⑨ 声明精确化：#344 六处已收口；全仓对象面裸用仅 #347 白名单

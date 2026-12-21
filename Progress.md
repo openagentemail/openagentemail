@@ -1291,3 +1291,20 @@ N/A。
 - 回归探针：`/home/ops/materials/obj-face-344/r3-regressions-20260923T133830Z.txt` sha256 `d0aba33002294cb6d593ea2f7aefc8159e770a26ea4e59690d439972d34998df` → mark含口令=false / fallback=`boom [redacted] tail` / A=8190 C=8192
 - 独立自审：`subagent-review-r3.md` → **PASS**（agent `a8c6d357-378a-4f64-b8db-d3e6a2bc4ca3`）
 - 白名单剩余：`failed to write executeJob dead letter`；`[send-log|notification-log|notification-devices] HIGH:`（#347）
+
+## 2026-09-23 · w344 R3b（总指挥批：672 盘文本 + 2191 dead-letter 收口）
+
+### 我们实现了哪些功能？
+1. **2191**：`logErr` → `describeFailureStack(logErr)`（672 盘文本脱敏已在 R3 落地，本轮复核）。
+2. **白名单收窄**：去掉 dead-letter 针头；残余仅三处 HIGH alert。
+3. **⑧b**：corrupt-log 盘行含配置口令 ⇒ 第二参脱敏；dead-letter 入口载荷有界+脱敏+换行；J8 针头防空洞仍绿。
+4. **#347** 正文同步：672/2191 已随 #344 收口。
+
+### 我们遇到了哪些错误？
+无施工红。
+
+### 我们是如何解决这些错误的？
+不适用。
+
+### 证据
+- focused / 全量 / 自审：见 completion R3b 段
