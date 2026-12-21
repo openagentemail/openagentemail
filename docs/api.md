@@ -26,8 +26,10 @@ The website docs are canonical — edit them in the [website repo](https://githu
 
 - `POST /v1/identities/:address/token`:
   - **空请求体（Empty Body）**：保留该身份当前已有 scopes 限制（安全收紧方向：避免因请求体缺失而意外重置铸造出全权票）。
-  - **显式 `{"scopes": null}`**：重置恢复为无限制的全权限身份票（legacy unscoped full power）。
+  - **非子身份显式传入 `{"scopes": null}`**：重置恢复为无限制的全权限身份票（legacy unscoped full power）。
   - **显式 `{"scopes": [...]}`**：以指定 scopes 数组替换现有权限集合（传入 `{"scopes": []}` 签发无 API 操作权限的受限票）。
+  - 若轮换后有子身份的权限超出父身份范围，返回 `409 children_exceed_new_scopes`，`children` 按地址排序。令牌、权限和委托均保持不变。UI 轮换保留原权限，通常不受影响，但已有越权子身份时也会返回 409。
+  - 可先收窄子身份权限，或在请求中加上 `"cascadeChildren": true`，一并将越权子身份的权限收窄至与父权限的交集。旧版无范围限制的子身份仅保留父权限中允许授予子身份的部分。子令牌不变，新权限立即生效，响应中的 `narrowedChildren` 为实际收窄的数量（可为 0）。轮换子身份时传入该字段会返回 400。
 
 ## Outbound webhooks
 

@@ -556,7 +556,9 @@ export type RotateIdentityTokenResult =
       prevScopes?: string[];
       scopes?: string[];
       identity: Identity;
+      narrowedChildren?: { address: string; prevScopes?: string[]; scopes: string[] }[];
     }
+  | { ok: false; error: 'children_exceed_new_scopes'; status: 409; children: string[] }
   | { ok: false; error: 'not_found'; status: 404 }
   | {
       ok: false;
@@ -662,6 +664,7 @@ function enforceChildRotateConstraints(
 export function rotateIdentityTokenDetailed(
   address: string,
   scopes?: string[] | null,
+  options?: { cascadeChildren?: boolean },
 ): RotateIdentityTokenResult {
   const identities = load();
   const needle = address.toLowerCase();
@@ -672,6 +675,24 @@ export function rotateIdentityTokenDetailed(
   const childDenied = enforceChildRotateConstraints(identity, identities, scopes);
   if (childDenied) return childDenied;
 
+  // Check preserved scopes too, since older stores may already contain broader grants.
+  const effective = scopes === undefined ? identity.scopes : scopes;
+  const cascade = !identity.parentIdentity && options?.cascadeChildren === true;
+  const affected = !identity.parentIdentity && Array.isArray(effective)
+    ? identities.filter((child) =>
+        child.parentIdentity === needle &&
+        (child.scopes === undefined || child.scopes.some((scope) => !effective.includes(scope))),
+      )
+    : [];
+  if (affected.length && !cascade) {
+    return {
+      ok: false,
+      error: 'children_exceed_new_scopes',
+      status: 409,
+      children: affected.map((child) => child.address).sort(),
+    };
+  }
+
   revokeDelegationsOnGranteeTokenRotate(needle);
   const prevScopes = identity.scopes !== undefined ? [...identity.scopes] : undefined;
   const { token, tokenHash } = generateToken();
@@ -680,10 +701,25 @@ export function rotateIdentityTokenDetailed(
     if (scopes === null) delete identity.scopes;
     else identity.scopes = [...scopes];
   }
+  const narrowedChildren = [];
+  if (cascade && effective) {
+    for (const child of affected) {
+      const previous = child.scopes;
+      child.scopes = previous === undefined
+        ? effective.filter((scope) => CHILD_GRANTABLE_SCOPES_SET.has(scope))
+        : previous.filter((scope) => effective.includes(scope));
+      narrowedChildren.push({
+        address: child.address,
+        ...(previous !== undefined ? { prevScopes: previous } : {}),
+        scopes: [...child.scopes],
+      });
+    }
+  }
   save(identities);
   return {
     ok: true,
     token,
+    ...(cascade ? { narrowedChildren } : {}),
     prevScopes,
     scopes: identity.scopes !== undefined ? [...identity.scopes] : undefined,
     identity: { ...identity },
