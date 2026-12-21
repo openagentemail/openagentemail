@@ -93,20 +93,100 @@ export function hasStrongOtpCue(text: string): boolean {
   return STRONG_OTP_CUE.test(text.normalize('NFKC').toLowerCase());
 }
 
+// A replacement can hide a '>' from later passes. For example, in
+// "<div <a>>" the anchor consumes the first '>' and the div the second.
+// Keep pending starts as offsets in the output so unmatched tags survive.
+function stripTags(html: string): string {
+  const tokens = /<(script|style|head)|(<a\b)|(<\/(?:p|div|li|tr|td|th|h[1-6]|section|article|table|ul|ol)>)|(<(?:p|div|li|tr|td|th|h[1-6]|section|article|table|ul|ol)\b)|(<br)|[<>]/gi;
+  const endings = new Map([
+    ['script', /<\/script>/gi],
+    ['style', /<\/style>/gi],
+    ['head', /<\/head>/gi],
+  ]);
+  const parts: string[] = [];
+  let cursor = 0;
+  let anchor = -1;
+  let block = -1;
+  let br = -1;
+  let generic = -1;
+
+  let match: RegExpExecArray | null;
+  while ((match = tokens.exec(html))) {
+    const start = match.index;
+    const [token, hidden, openAnchor, closeBlock, openBlock, openBr] = match;
+    if (hidden) {
+      // Each successful lookup skips the whole match. A failed lookup
+      // rules out this name for the rest of the input (three names total).
+      const name = hidden.toLowerCase();
+      const end = endings.get(name);
+      if (end) {
+        end.lastIndex = tokens.lastIndex;
+        if (end.test(html)) {
+          parts.push(html.slice(cursor, start), ' ');
+          cursor = tokens.lastIndex = end.lastIndex;
+          continue;
+        }
+        endings.delete(name);
+      }
+    }
+
+    if (token !== '>' && !closeBlock) {
+      if (anchor >= 0) continue;
+      if (openAnchor) {
+        parts.push(html.slice(cursor, start));
+        anchor = parts.length;
+      } else if (block >= 0) {
+        continue;
+      } else if (openBlock) {
+        parts.push(html.slice(cursor, start));
+        block = parts.length;
+      } else {
+        if (generic >= 0 && !openBr) continue;
+        parts.push(html.slice(cursor, start));
+        if (generic < 0) generic = parts.length;
+        if (openBr) br = parts.length;
+      }
+      cursor = start;
+      continue;
+    }
+
+    if (anchor >= 0) {
+      parts.length = anchor;
+      parts.push(' ');
+      anchor = -1;
+    } else if (closeBlock) {
+      parts.push(html.slice(cursor, start), '\n');
+    } else if (block >= 0) {
+      parts.length = block;
+      parts.push('\n');
+      block = -1;
+    } else {
+      parts.push(html.slice(cursor, start));
+      // Only the last <br can match. These suffixes are disjoint since
+      // every '>' reaching this stage clears the pending break.
+      if (br >= 0 && /^<br\s*\/?$/i.test(parts.slice(br).join(''))) {
+        parts.length = br;
+        parts.push('\n');
+        if (generic === br) generic = -1;
+      } else {
+        // <[^>]+> requires at least one character between the brackets.
+        if (generic < 0 || (generic === parts.length - 1 && parts[generic] === '<')) {
+          parts.push('>');
+        } else {
+          parts.length = generic;
+        }
+        generic = -1;
+      }
+      br = -1;
+    }
+    cursor = tokens.lastIndex;
+  }
+  parts.push(html.slice(cursor));
+  return parts.join('');
+}
+
 export function htmlToText(html: string): string {
-  let s = html;
-  // Drop non-content blocks entirely.
-  s = s.replace(/<(script|style|head)[\s\S]*?<\/\1>/gi, ' ');
-  // Keep anchor destinations visible so bare-URL extraction still works.
-  s = s.replace(/<a\b[^>]*>/gi, ' ');
-  // Block-level boundaries become newlines (open and close tags).
-  s = s.replace(/<\/(p|div|li|tr|td|th|h[1-6]|section|article|table|ul|ol)>/gi, '\n');
-  s = s.replace(/<(p|div|li|tr|td|th|h[1-6]|section|article|table|ul|ol)\b[^>]*>/gi, '\n');
-  s = s.replace(/<br\s*\/?>/gi, '\n');
-  // Inline tags vanish WITHOUT a space — codes are often split across
-  // spans ("G- <span>77</span><span>4102</span>") and must rejoin.
-  s = s.replace(/<[^>]+>/g, '');
-  s = decodeEntities(s);
+  let s = decodeEntities(stripTags(html));
   // Tidy whitespace per line, collapse blank runs.
   s = s
     .split('\n')

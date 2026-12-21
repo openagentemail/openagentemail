@@ -976,6 +976,12 @@ describe('mail-arrival notification watcher', () => {
     expect(far).toEqual([]);
   });
 
+  test('otp policy ignores codes from oversized HTML-only messages', async () => {
+    const raw = 'From: auth@example.net\r\nContent-Type: text/html\r\n\r\n' +
+      '<p>Your code is 482731</p>' + 'x'.repeat(512 * 1024);
+    expect(await dispatches(message('auth@example.net', raw), 'otp')).toEqual([]);
+  });
+
   test('otp policy scans the HTML alternative for alnum codes (F140)', async () => {
     // Stub plain-text part, credential only in the HTML part: extractCodes
     // (digits only) finds nothing, so only the alnum pass can classify.

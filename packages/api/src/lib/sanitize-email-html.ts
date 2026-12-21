@@ -2,6 +2,10 @@ import sanitizeHtml from 'sanitize-html';
 
 export const MAX_EMAIL_HTML_LENGTH = 512 * 1024;
 
+export function capEmailHtml(html: unknown): string | undefined {
+  return typeof html === 'string' && html.length <= MAX_EMAIL_HTML_LENGTH ? html : undefined;
+}
+
 const ALLOWED_TAGS = [
   'p',
   'br',
