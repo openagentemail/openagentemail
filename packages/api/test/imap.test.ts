@@ -229,10 +229,60 @@ describe('IMAP 列表排序（端到端）', () => {
 
     const summaries = await listMessages('victim@test.example');
     expect(summaries[0]?.hasOtp).toBe(true);
+    expect(summaries[0]?.snippet).toBe('Your verification code is 482731.');
+    const detail = await getMessage('victim@test.example', '13');
+    expect(detail?.text).toBe('Your verification code is 482731.');
   });
 });
 
 describe('IMAP 超大 HTML 详情', () => {
+  const oversized = '<p>Your code is 482731</p>' + 'x'.repeat(512 * 1024);
+  const plain = 'Your code is 937154';
+
+  for (const [kind, body, expected] of [
+    ['HTML only', 'Content-Type: text/html\r\n\r\n' + oversized, ''],
+    [
+      'multipart/mixed',
+      'Content-Type: multipart/mixed; boundary=oae\r\n\r\n' +
+        '--oae\r\nContent-Type: text/html\r\n\r\n' + oversized + '\r\n' +
+        '--oae\r\nContent-Type: text/plain\r\n\r\n' + plain + '\r\n--oae--\r\n',
+      plain,
+    ],
+  ] as const) {
+    test(`list and read use only real plain text for oversized HTML (${kind})`, async () => {
+      const message = inboxMessage(16, 'victim@test.example', 'victim@test.example');
+      message.source = Buffer.from('To: victim@test.example\r\n' + body);
+      fakeMessages = [message];
+
+      const [summary] = await listMessages('victim@test.example');
+      expect(summary?.snippet).toBe(expected);
+      expect(summary?.hasOtp).toBe(Boolean(expected));
+      const detail = await getMessage('victim@test.example', '16');
+      expect(detail?.text).toBe(expected);
+      expect(detail?.otp.codes).toEqual(expected ? ['937154'] : []);
+    });
+  }
+
+  test('list and read skip oversized HTML when the plain part is blank', async () => {
+    const message = inboxMessage(15, 'victim@test.example', 'victim@test.example');
+    const html = '<p>Your code is 482731</p>' + 'x'.repeat(512 * 1024);
+    message.source = Buffer.from(
+      'To: victim@test.example\r\n' +
+        'Content-Type: multipart/alternative; boundary=oae\r\n\r\n' +
+        '--oae\r\nContent-Type: text/plain\r\n\r\n   \r\n' +
+        '--oae\r\nContent-Type: text/html\r\n\r\n' + html + '\r\n--oae--\r\n',
+    );
+    fakeMessages = [message];
+
+    const [summary] = await listMessages('victim@test.example');
+    expect(summary?.snippet).toBe('');
+    expect(summary?.hasOtp).toBe(false);
+    const detail = await getMessage('victim@test.example', '15');
+    expect(detail?.text).toBe('');
+    expect(detail?.otp.codes).toEqual([]);
+    expect(detail?.html === html).toBe(true);
+  });
+
   test('链接与 OTP 提取跳过超限 HTML 部分', async () => {
     const message = inboxMessage(14, 'victim@test.example', 'victim@test.example');
     message.source = Buffer.from(

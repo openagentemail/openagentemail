@@ -8,7 +8,6 @@
  * read authorization; a watcher must never invent a second interpretation.
  */
 
-import { simpleParser } from 'mailparser';
 import type { FetchMessageObject, ImapFlow } from 'imapflow';
 import { config } from './config.ts';
 import {
@@ -37,7 +36,8 @@ import {
   otpCodeRunRe,
   STRONG_OTP_CUES,
 } from './otp.ts';
-import { MAX_EMAIL_HTML_LENGTH } from './sanitize-email-html.ts';
+import { parseMailForExtraction } from './parse-mail.ts';
+import { capEmailHtml } from './sanitize-email-html.ts';
 import { approvalEventForWatcher } from './tasks.ts';
 import { truncateUtf8Bytes } from './utf8-truncate.ts';
 import {
@@ -1258,17 +1258,15 @@ export async function processWatchedMessage(
 
   if (message.source) {
     try {
-      const parsed = await simpleParser(message.source);
+      const { parsed, text: bodyText } = await parseMailForExtraction(message.source);
       if (!extras.subject && typeof parsed.subject === 'string') {
         extras.subject = parsed.subject;
       }
       if (!extras.from && parsed.from?.text) {
         extras.from = parsed.from.text;
       }
-      const html = typeof parsed.html === 'string' && parsed.html.length <= MAX_EMAIL_HTML_LENGTH
-        ? parsed.html
-        : undefined;
-      const parsedText = (parsed.text ?? '').trim();
+      const html = capEmailHtml(parsed.html);
+      const parsedText = bodyText.trim();
       const htmlText = html ? htmlToText(html) : '';
       const text = parsedText || htmlText;
       const otp = extractOtp(text, html);
