@@ -52,6 +52,16 @@ export const OPERATION_POLICIES: readonly OperationPolicy[] = [
     requiredScope: 'messages:send',
     matches: (method, path) => method === 'POST' && path === '/v1/send',
   },
+  {
+    id: 'send:history:list',
+    requiredScope: 'messages:send',
+    matches: (method, path) => method === 'GET' && path === '/v1/send/history',
+  },
+  {
+    id: 'send:history:get',
+    requiredScope: 'messages:send',
+    matches: (method, path) => method === 'GET' && /^\/v1\/send\/history\/[^/]+$/.test(path),
+  },
 ];
 
 // Note on future expansion: If SUPPORTED_SCOPES is extended beyond 'read:messages',
@@ -59,7 +69,7 @@ export const OPERATION_POLICIES: readonly OperationPolicy[] = [
 //
 // #275 scopes（追加，不改既有 read 语义）：
 // - identities:create → POST /v1/identities（非 admin 创建归属子；删/rotate/push-tier 仍 admin-only）
-// - messages:send → POST /v1/send（自身或 parentIdentity 归属的子 from）
+// - messages:send → POST /v1/send（自身或 parentIdentity 归属的子 from），GET /v1/send/history 及详情（仅自身）
 
 /**
  * Centralized scope policy enforcement middleware for all /v1/* REST routes.

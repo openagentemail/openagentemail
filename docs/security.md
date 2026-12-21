@@ -42,7 +42,7 @@ Cross-domain reuse of the same localpart is allowed. Each identity's ntfy agent 
 - **有界：** 每身份每限流窗口最多 1 条 `rate_limited`；from/to 单项 ≤254；硬上限 **10_000 行或 8MB**（先到先限，append/compact drop-oldest）。追加热路径不全量解析。
 - **UI：** Dashboard Sent 文件夹读本日志，不再用 IMAP From 匹配（那条路径对 API 发送几乎永远为空且误导）。
 - **INBOX：** 本路径不 IMAP-append 副本，不污染 unseen / Overview。
-- **ACL：** admin 可全量或按 from 筛；identity 只能看自己的 from，看他人 403。
+- **ACL：** admin 可全量或按 from 筛；identity 只能看自己的 from，看他人 403。受限身份票查询列表和详情都需要 `messages:send`，仅有 `read:messages` 返回 403。
 - **纪律：** 单写者、0600、tmp+fsync+rename+目录 fsync（含首次创建）、corrupt fail-closed、30 天 sweeper。
 
 ## Optional outbound compliance archive (#72)
