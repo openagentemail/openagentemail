@@ -3,10 +3,13 @@ import {
   BARE_URL_RE,
   bareUrlSpans,
   CODE_KEYWORDS,
+  extractBodyAlnumCodes,
   extractCodes,
   extractHttpLinks,
   extractLinks,
+  extractMetaAlnumCodes,
   extractOtp,
+  isDisplayableAlnumCode,
   htmlToText,
   maskNormalizedHttpUrls,
   splitBareUrlCandidate,
@@ -1095,6 +1098,76 @@ describe('extractLinks', () => {
     expect(extractHttpLinks("see https://example.com/verify' end")).toEqual([
       'https://example.com/verify',
     ]);
+  });
+});
+
+describe('extractOtp alphanumeric codes', () => {
+  test('keeps mixed codes and shouted letters but excludes cue words and prose', () => {
+    expect(extractOtp('Your verification code is K7Q9XZ').codes).toEqual(['K7Q9XZ']);
+    expect(extractOtp('Your code: A1B2C3').codes).toEqual(['A1B2C3']);
+    expect(extractOtp('Your CODE is WXYZ').codes).toEqual(['WXYZ']);
+    expect(extractOtp('Your code has expired').codes).toEqual([]);
+    expect(extractOtp('Reference K7Q9XZ, A1B2C3, WXYZ').codes).toEqual([]);
+  });
+
+  test('excludes prose and cues attached to numeric codes', () => {
+    expect(extractOtp('Your code 1234').codes).toEqual(['1234']);
+    expect(extractOtp('Your code is 1234. Do not share it.').codes).toEqual(['1234']);
+    expect(extractOtp('Your OTP 4321 expires soon').codes).toEqual(['4321']);
+    expect(extractOtp('Code: 12-34. Do').codes).toEqual(['12-34']);
+  });
+
+  test('keeps numeric codes in extraction order before mixed codes', () => {
+    expect(extractOtp('Your code is ABC 123').codes).toEqual(['ABC 123']);
+    expect(extractOtp('Your code: ABC-1234').codes).toEqual(['1234', 'ABC-1234']);
+    expect(extractOtp('Code: ABC-1234, 567890, A1B2C3').codes).toEqual([
+      '1234', '567890', 'A1B2C3', 'ABC-1234',
+    ]);
+    expect(extractOtp('Code: ABC-12-34, 1234').codes).toEqual(['1234', '12-34', 'ABC-12-34']);
+    expect(extractOtp('Code: ＡＢ－１２３４, 1234').codes).toEqual(['１２３４', '1234', 'ＡＢ－１２３４']);
+  });
+
+  test('drops prose durations and URL path segments, and keeps sentence-split and chained codes', () => {
+    expect(extractOtp('Your code is K7Q9XZ and is valid for 10 minutes').codes).toEqual(['K7Q9XZ']);
+    expect(extractOtp('Your code has been valid for 10 minutes').codes).toEqual([]);
+    expect(extractOtp('Read https://example.com/code/AB12').codes).toEqual([]);
+    expect(extractOtp('Code: ABC-123. Do not share').codes).toEqual(['ABC-123']);
+    expect(extractOtp('Code: A-1-b-2').codes).toEqual(['A-1-b-2']);
+    expect(extractOtp('Your code is ABC-123. Please do not share.').codes).toEqual(['ABC-123']);
+    expect(extractOtp('Code: A1. Do not share').codes).toEqual([]);
+    expect(extractOtp('Code: ab-12').codes).toEqual(['ab-12']);
+    expect(extractOtp('Code: Abc-123').codes).toEqual(['Abc-123']);
+    expect(extractOtp('OTP CODE').codes).toEqual([]);
+    expect(extractOtp('CODE IS').codes).toEqual([]);
+    expect(extractOtp('Your code expires in 10min').codes).toEqual([]);
+    expect(extractOtp('Your code is 123456. Valid for 10min').codes).toEqual(['123456']);
+    expect(extractOtp('code' + ' '.repeat(156) + 'AB12CDEF').codes).toEqual([]);
+    expect(extractOtp('Code: AB-12． Do not share').codes).toEqual(['AB-12']);
+    expect(extractOtp('Your code is A1B2-C3D4').codes).toEqual(['A1B2-C3D4']);
+    expect(extractOtp('Your code expires in 10MIN').codes).toEqual([]);
+    expect(extractOtp('Code: AB12. 30 seconds remaining').codes).toEqual(['AB12']);
+    expect(extractOtp('Your code is A1B2. Backup code: A1B2-C3D4').codes).toEqual(['A1B2', 'A1B2-C3D4']);
+    expect(extractOtp('验证码Ａ１Ｂ２').codes).toEqual(['Ａ１Ｂ２']);
+  });
+
+  test('scans combined text and HTML and deduplicates repeated forms', () => {
+    expect(extractOtp('Your code:', '<p>K7Q9XZ</p>').codes).toEqual(['K7Q9XZ']);
+    expect(extractOtp('Code: A1B2C3', '<p>Code: A1B2C3, K7Q9XZ</p>').codes)
+      .toEqual(['A1B2C3', 'K7Q9XZ']);
+  });
+
+  test('matches displayable push body and subject candidates on short samples', () => {
+    for (const text of ['Your code: ABC-1234', 'Code: Ⓐ①Ⓑ②', '验证码Ａ１Ｂ２', 'Code: WXYZ, A1B2C3']) {
+      const subject = extractMetaAlnumCodes(text).filter(isDisplayableAlnumCode);
+      expect(subject.length).toBeGreaterThan(0);
+      expect(extractOtp(text).codes).toEqual([...extractCodes(text), ...subject]);
+      expect(extractOtp('Open in HTML', '<p>' + text + '</p>').codes)
+        .toEqual(expect.arrayContaining(extractBodyAlnumCodes('Open in HTML', text)));
+    }
+  });
+
+  test('ignores distant forms outside body cue windows', () => {
+    expect(extractOtp('Code: K7Q9XZ ' + 'x'.repeat(2000) + ' A1B2C3').codes).toEqual(['K7Q9XZ']);
   });
 });
 
