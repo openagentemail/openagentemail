@@ -1279,6 +1279,137 @@ describe('Issue #275: scoped identities create + parent ownership', () => {
   });
 });
 
+describe('Parent token rotation and existing child scopes', () => {
+  const both = ['read:messages', 'messages:send'];
+  const fullParent = ['identities:create', ...both];
+  const readParent = ['identities:create', 'read:messages'];
+
+  function family(scopes: string[] | null = fullParent) {
+    const parent = createIdentity({ scopes: scopes ?? undefined })!;
+    const address = parent.identity.address;
+    const child = createIdentity({ parentIdentity: address, scopes: both })!;
+    return { parent, address, child };
+  }
+
+  function rotate(address: string, body?: unknown) {
+    return app.request(`/v1/identities/${address}/token`, {
+      method: 'POST',
+      headers: authJson(adminKey),
+      body: JSON.stringify(body),
+    });
+  }
+
+  test('blocks narrowing until explicitly cascaded, then enforces and audits only changed grants', async () => {
+    const { readAuditEvents } = await import('../src/lib/audit.ts');
+    const { parent, address, child } = family();
+    const sibling = createIdentity({ parentIdentity: address, scopes: ['read:messages'] })!;
+    const before = readAuditEvents();
+    const blocked = await rotate(address, { scopes: readParent });
+    expect(blocked.status).toBe(409);
+    expect(await blocked.json()).toEqual({
+      error: 'children_exceed_new_scopes',
+      children: [child.identity.address],
+    });
+    expect(findIdentityByToken(parent.token)?.scopes).toEqual(fullParent);
+    expect(findIdentityByToken(child.token)?.scopes).toEqual(both);
+    expect(readAuditEvents()).toEqual(before);
+
+    const retry = await rotate(address, { scopes: readParent, cascadeChildren: true });
+    expect(retry.status).toBe(200);
+    expect(await retry.json()).toMatchObject({ scopes: readParent, narrowedChildren: 1 });
+    expect(findIdentityByToken(parent.token)).toBeUndefined();
+    expect(findIdentityByToken(sibling.token)).toEqual(sibling.identity);
+    expect(findIdentityByToken(child.token)?.scopes).toEqual(['read:messages']);
+    const send = await app.request('/v1/send', {
+      method: 'POST',
+      headers: authJson(child.token),
+      body: JSON.stringify({
+        from: child.identity.address, to: 'rcpt@example.net', subject: 'no', text: 'x',
+      }),
+    });
+    expect(send.status).toBe(403);
+    expect(await send.json()).toEqual({ error: 'forbidden: insufficient_scope' });
+    const events = readAuditEvents({ event: 'identity.scopes.narrow' })
+      .filter((event) => event.parentIdentity === address);
+    expect(events).toHaveLength(1);
+    expect(events[0]).toMatchObject({
+      address: child.identity.address, prevScopes: both, scopes: ['read:messages'], outcome: 'ok',
+    });
+  });
+
+  test('empty parent grant requires consent to remove all child permissions', async () => {
+    const { address, child } = family();
+    expect((await rotate(address, { scopes: [] })).status).toBe(409);
+    expect((await rotate(address, { scopes: [], cascadeChildren: true })).status).toBe(200);
+    expect(findIdentityByToken(child.token)?.scopes).toEqual([]);
+  });
+
+  test('unscoped parent must also check children when adopting scopes', async () => {
+    const { address } = family(null);
+    expect((await rotate(address, { scopes: readParent })).status).toBe(409);
+  });
+
+  test('keeping, widening and resetting compliant grants leave child tokens unchanged', async () => {
+    const { address, child } = family(both);
+    for (const body of [undefined, { scopes: fullParent }, { scopes: null }]) {
+      const response = await rotate(address, body);
+      expect(response.status).toBe(200);
+      expect(await response.json()).not.toHaveProperty('narrowedChildren');
+      expect(findIdentityByToken(child.token)).toEqual(child.identity);
+    }
+    expect(findIdentity(address)?.scopes).toBeUndefined();
+    const unchanged = await rotate(address, { scopes: fullParent, cascadeChildren: true });
+    expect(await unchanged.json()).toMatchObject({ narrowedChildren: 0 });
+  });
+
+  test('preserving stale scopes checks children and cascade alone repairs legacy grants', async () => {
+    const { address, child } = family(readParent);
+    const legacy = createIdentity({ parentIdentity: address })!;
+    expect((await rotate(address)).status).toBe(409);
+    const response = await rotate(address, { cascadeChildren: true });
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({ scopes: readParent, narrowedChildren: 2 });
+    expect(findIdentityByToken(legacy.token)?.scopes).toEqual(['read:messages']);
+    expect(findIdentityByToken(child.token)?.scopes).toEqual(['read:messages']);
+    const { readAuditEvents } = await import('../src/lib/audit.ts');
+    const audit = readAuditEvents({ event: 'identity.scopes.narrow' })
+      .find((event) => event.address === legacy.identity.address);
+    expect(audit).toBeDefined();
+    expect(audit).not.toHaveProperty('prevScopes');
+  });
+
+  test('rejects malformed options, unknown fields and either boolean on a child', async () => {
+    const { address, child } = family();
+    for (const body of [{}, { cascadeChildren: 'true' }, { cascadeChildren: null }, { extra: true }, []]) {
+      const response = await rotate(address, body);
+      expect(response.status).toBe(400);
+      expect(await response.json()).toMatchObject({ error: 'invalid_request' });
+    }
+    for (const cascadeChildren of [true, false]) {
+      const response = await rotate(child.identity.address, { cascadeChildren });
+      expect(response.status).toBe(400);
+      expect(await response.json()).toMatchObject({ error: 'invalid_request' });
+    }
+  });
+
+  test('store and wrapper leave identities and delegations intact on conflict', async () => {
+    const { createDelegation, findActiveDelegation } = await import('../src/lib/delegations.ts');
+    const { rotateIdentityToken } = await import('../src/lib/identities.ts');
+    const { address, child } = family();
+    const second = createIdentity({ parentIdentity: address, scopes: ['messages:send'] })!;
+    const mailbox = 'grantor@test.example';
+    const grant = createDelegation({ mailbox, grantee: address, createdBy: mailbox });
+    const before = readFileSync(storeFile(), 'utf8');
+    expect(rotateIdentityTokenDetailed(address, readParent)).toEqual({
+      ok: false, error: 'children_exceed_new_scopes', status: 409,
+      children: [child.identity.address, second.identity.address].sort(),
+    });
+    expect(rotateIdentityToken(address, readParent)).toBeNull();
+    expect(readFileSync(storeFile(), 'utf8')).toBe(before);
+    expect(findActiveDelegation(mailbox, address)?.id).toBe(grant.id);
+  });
+});
+
 // 本文件的假 IMAP / MCP_PUBLIC_URL 不得留给后续测试文件。
 afterAll(() => {
   restoreRealImapFlow();
