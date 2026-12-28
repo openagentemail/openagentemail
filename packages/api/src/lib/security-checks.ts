@@ -5,11 +5,10 @@
  * It never changes configuration, never returns secrets, and never returns
  * webhook URLs or token material. Findings name identities by address only.
  */
-import { existsSync, readFileSync } from 'node:fs';
-import { join } from 'node:path';
 import { config } from './config.ts';
 import { listIdentities, listIdentityAddressesWithToken } from './identities.ts';
 import { isSupportedScope } from './identity-scopes.ts';
+import { inspectWebhooksReadOnly } from './webhook-store.ts';
 
 export type SecuritySeverity = 'high' | 'medium' | 'low';
 
@@ -49,8 +48,11 @@ const WEBHOOK_FAILING_THRESHOLD = 3;
 function isLoopbackHost(hostname: string): boolean {
   const h = hostname.toLowerCase().replace(/^\[|\]$/g, '');
   if (h === 'localhost' || h === '::1') return true;
+  // IPv4-mapped IPv6 loopback (URL parser normalizes ::ffff:127.0.0.1 -> ::ffff:7f00:1)
+  if (/^::ffff:7f[0-9a-f]{2}:[0-9a-f]{1,4}$/.test(h)) return true;
+  const v4 = h.startsWith('::ffff:') ? h.slice(7) : h;
   // Only a literal IPv4 address in 127.0.0.0/8; names like 127.example.com are not loopback.
-  const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(h);
+  const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(v4);
   return !!m && m[1] === '127' && m.slice(1).every((part) => Number(part) <= 255);
 }
 
@@ -263,7 +265,7 @@ function checkSigningSecrets(): SecurityCheckResult {
       );
       if (prevFinding) {
         prevFinding.remediation =
-          'Remove WEBHOOK_SIGNING_SECRET_PREVIOUS once receivers have migrated to the current signing secret, or replace it with a strong random value if rotation is still in progress.';
+          'Coordinate with receivers to migrate to the current signing secret, then remove WEBHOOK_SIGNING_SECRET_PREVIOUS. Do not replace it with a new random value while receivers still verify signatures from the previous key, as doing so will break their verification immediately.';
         findings.push(prevFinding);
       }
     }
@@ -317,63 +319,12 @@ function checkMcpTransport(): SecurityCheckResult {
   };
 }
 
-interface ReadOnlyWebhookRecord {
-  id: string;
-  state: string;
-  disabledReason?: string;
-  consecutiveFailures: number;
-}
-
-function readWebhooksReadOnly(): ReadOnlyWebhookRecord[] {
-  const storeFile = join(config.dataDir, 'webhooks.json');
-  const failClosedFile = join(config.dataDir, 'webhooks.json.failclosed');
-  if (existsSync(failClosedFile)) {
-    throw new Error('webhook_store_failclosed');
-  }
-  if (!existsSync(storeFile)) return [];
-  const parsed = JSON.parse(readFileSync(storeFile, 'utf8')) as {
-    schemaVersion?: unknown;
-    webhooks?: unknown;
-  };
-  if (!parsed || typeof parsed !== 'object' || parsed.schemaVersion !== 1 || !Array.isArray(parsed.webhooks)) {
-    throw new Error('webhook_store_corrupt');
-  }
-  const records: ReadOnlyWebhookRecord[] = [];
-  for (const item of parsed.webhooks) {
-    if (!item || typeof item !== 'object' || Array.isArray(item)) {
-      throw new Error('webhook_store_corrupt');
-    }
-    const r = item as Record<string, unknown>;
-    if (
-      typeof r.id !== 'string' ||
-      !r.id.startsWith('whk_') ||
-      typeof r.url !== 'string' ||
-      typeof r.address !== 'string' ||
-      !Array.isArray(r.events) ||
-      typeof r.contentScope !== 'string' ||
-      typeof r.secretSalt !== 'string' ||
-      typeof r.createdAt !== 'string' ||
-      typeof r.state !== 'string' ||
-      typeof r.consecutiveFailures !== 'number'
-    ) {
-      throw new Error('webhook_store_corrupt');
-    }
-    records.push({
-      id: r.id,
-      state: r.state,
-      disabledReason: typeof r.disabledReason === 'string' ? r.disabledReason : undefined,
-      consecutiveFailures: r.consecutiveFailures,
-    });
-  }
-  return records;
-}
-
 function checkFailingWebhooks(): SecurityCheckResult {
   const findings: SecurityFinding[] = [];
   if (config.webhooks.enabled) {
-    let hooks: ReadOnlyWebhookRecord[];
+    let hooks: ReturnType<typeof inspectWebhooksReadOnly>;
     try {
-      hooks = readWebhooksReadOnly();
+      hooks = inspectWebhooksReadOnly();
     } catch {
       findings.push({
         check: 'failing_webhooks',

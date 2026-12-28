@@ -10,7 +10,6 @@ process.env.SMTP_USER = 'agent@test.example';
 process.env.SMTP_PASS = 'smtp-secret';
 process.env.DATA_DIR = mkdtempSync(join(tmpdir(), 'oae-security-checks-'));
 process.env.UI_ENABLED = 'false';
-process.env.MCP_PUBLIC_URL = 'http://localhost';
 
 const { describe, expect, test } = await import('bun:test');
 const { createApp } = await import('../src/app.ts');
