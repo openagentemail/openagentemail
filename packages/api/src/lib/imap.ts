@@ -76,6 +76,8 @@ export interface MessageDetail {
   date: string;
   text: string;
   html?: string;
+  /** Set when raw or CID-expanded HTML exceeds MAX_EMAIL_HTML_LENGTH. */
+  htmlTooLarge?: boolean;
   otp: OtpExtraction;
   links: string[];
   /**
@@ -820,9 +822,14 @@ function sourceFromParsed(parsed: ParsedMail): MailSource {
   return classifyMailSource(stamp, fields, config.taskSigningSecret);
 }
 
-export function toDetail(uid: number, parsed: ParsedMail, bodyText?: string): MessageDetail {
+export function toDetail(
+  uid: number,
+  parsed: ParsedMail,
+  bodyText?: string,
+  htmlOversized = false,
+): MessageDetail {
   const html = typeof parsed.html === 'string' ? parsed.html : undefined;
-  const extractableHtml = capEmailHtml(html);
+  const extractableHtml = htmlOversized ? undefined : capEmailHtml(html);
   // Direct callers without the source cannot recover plain text from oversized mail.
   const fallback = html && !extractableHtml ? '' : parsed.text ?? '';
   const text = (bodyText ?? fallback).trim() || (extractableHtml ? htmlToText(extractableHtml) : '');
@@ -841,6 +848,7 @@ export function toDetail(uid: number, parsed: ParsedMail, bodyText?: string): Me
     date: (parsed.date ?? new Date(0)).toISOString(),
     text,
     ...(html ? { html } : {}),
+    ...(html && (htmlOversized || !extractableHtml) ? { htmlTooLarge: true } : {}),
     otp,
     links: extractHttpLinks(text, extractableHtml),
     source: sourceFromParsed(parsed),
@@ -943,8 +951,7 @@ async function buildMessageSummaries(
     const full = await client.fetchOne(msg.uid, { source: true }, { uid: true });
     if (full && full.source) {
       try {
-        const { parsed, text: bodyText } = await parseMailForExtraction(full.source);
-        const html = capEmailHtml(parsed.html);
+        const { parsed, text: bodyText, html } = await parseMailForExtraction(full.source);
         const text = bodyText.trim() || (html ? htmlToText(html) : '');
         snippet = makeSnippet(text);
         const otp = extractOtp(text, html);
@@ -1170,8 +1177,8 @@ async function getMessageWith(
   if (!Number.isInteger(uid) || uid <= 0) return null;
   const msg = await client.fetchOne(uid, { source: true, envelope: true, headers: ['delivered-to'] }, { uid: true });
   if (!msg || !msg.source || !messageAccessibleToAddress(msg, address)) return null;
-  const { parsed, text } = await parseMailForExtraction(msg.source);
-  return toDetail(msg.uid, parsed, text);
+  const { parsed, text, htmlOversized } = await parseMailForExtraction(msg.source);
+  return toDetail(msg.uid, parsed, text, htmlOversized);
 }
 
 export async function getMessage(

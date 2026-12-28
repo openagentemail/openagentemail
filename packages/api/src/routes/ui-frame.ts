@@ -134,6 +134,14 @@ export function createUiFrameRoutes(
     if (!message.html) {
       return frameResponse(c, ctx, errorBody(ctx, 'frame.error.noHtml'), 404);
     }
+    if (message.htmlTooLarge) {
+      return frameResponse(
+        c,
+        ctx,
+        errorBody(ctx, 'frame.error.tooLarge'),
+        413,
+      );
+    }
 
     const sanitized = sanitize(message.html);
     if (sanitized.kind === 'too_large') {

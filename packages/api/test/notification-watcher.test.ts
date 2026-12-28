@@ -982,6 +982,61 @@ describe('mail-arrival notification watcher', () => {
     expect(await dispatches(message('auth@example.net', raw), 'otp')).toEqual([]);
   });
 
+  describe('tier 2 metadata under the all policy', () => {
+    const recipients = [{ ...baseIdentities[0]!, pushContentTier: 2 }];
+
+    for (const code of ['482731', 'A1B2', 'WXYZ']) {
+      test(`masks a cue-less subject repeating ${code} from oversized HTML`, async () => {
+        const raw = 'Content-Type: text/html\r\n\r\n' +
+          `<p>Your verification code is ${code}</p>` + 'x'.repeat(512 * 1024);
+        const calls = await dispatches(message('auth@example.net', raw, `Reference ${code}`), 'all', recipients);
+        expect(calls).toHaveLength(1);
+        expect(calls[0].message).toContain('Subject: Reference •••');
+        expect(calls[0].message).toContain('auth@example.net');
+        expect(JSON.stringify(calls[0])).not.toContain(code);
+        expect(calls[0].message).not.toContain('contains OTP');
+      });
+    }
+
+    test('masks both fields even when a plain alternative is available', async () => {
+      const raw = [
+        'Content-Type: multipart/alternative; boundary=alt', '',
+        '--alt', 'Content-Type: text/plain', '', 'Your verification code is 654321.',
+        '--alt', 'Content-Type: text/html', '',
+        '<p>Your verification code is 482731</p>' + 'x'.repeat(512 * 1024),
+        '--alt--', '',
+      ].join('\r\n');
+      const calls = await dispatches(message('A1B2@example.net', raw, 'Reference 482-731'), 'all', recipients);
+      expect(calls).toHaveLength(1);
+      expect(calls[0].message).toContain('contains OTP');
+      expect(calls[0].message).toContain('Subject: Reference •••');
+      expect(calls[0].message).not.toContain('A1B2');
+    });
+
+    test('masks embedded delimited alnum codes inside overlong runs when HTML is oversized', async () => {
+      const raw = 'Content-Type: text/html\r\n\r\n' +
+        '<p>Your verification code is WX YZ</p>' + 'x'.repeat(512 * 1024);
+      for (const subject of ['US UK CA WX YZ', 'US-UK-CA-WX-12', 'US UK CA ABCD YZ']) {
+        const calls = await dispatches(message('auth@example.net', raw, subject), 'all', recipients);
+        expect(calls).toHaveLength(1);
+        expect(calls[0].message).not.toContain('WX');
+        expect(calls[0].message).not.toContain('YZ');
+        expect(calls[0].message).not.toContain('12');
+        expect(calls[0].message).not.toContain('ABCD');
+        expect(calls[0].message).toContain('Subject: •••');
+      }
+    });
+
+        test('keeps unrelated references visible for within-cap HTML', async () => {
+      const raw = 'Content-Type: text/html\r\n\r\n<p>Your verification code is 654321.</p>';
+      const subject = 'Reference 482731, A1B2';
+      const calls = await dispatches(message('auth@example.net', raw, subject), 'all', recipients);
+      expect(calls).toHaveLength(1);
+      expect(calls[0].message).toContain(`Subject: ${subject}`);
+      expect(calls[0].message).toContain('auth@example.net');
+    });
+  });
+
   test('otp policy scans the HTML alternative for alnum codes (F140)', async () => {
     // Stub plain-text part, credential only in the HTML part: extractCodes
     // (digits only) finds nothing, so only the alnum pass can classify.

@@ -19,7 +19,6 @@ import type {
 import { messageRecipients } from './imap.ts';
 import { classifyAutoSubmitted, type AutoSubmitted } from './auto-submitted.ts';
 import { parseMailForExtraction } from './parse-mail.ts';
-import { capEmailHtml } from './sanitize-email-html.ts';
 import { extractOtp, htmlToText } from './otp.ts';
 import {
   enqueueWebhookDelivery,
@@ -200,7 +199,7 @@ export function createWebhookSink(watermark: SinkWatermark = {}): EventSink {
 
       if (message.source) {
         try {
-          const { parsed, text: bodyText } = await parseMailForExtraction(message.source);
+          const { parsed, text: bodyText, html } = await parseMailForExtraction(message.source);
           if (typeof parsed.subject === 'string') subject = parsed.subject;
           if (parsed.from?.value?.[0]?.address) {
             fromAddress = parsed.from.value[0].address;
@@ -220,7 +219,6 @@ export function createWebhookSink(watermark: SinkWatermark = {}): EventSink {
             rfc822MessageId = parsed.messageId;
           }
 
-          const html = capEmailHtml(parsed.html);
           text = bodyText.trim() || (html ? htmlToText(html) : '');
 
           const otp = extractOtp(text, html);
