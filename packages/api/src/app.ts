@@ -20,6 +20,7 @@ import {
 import { getMcpLoopbackBase } from './lib/mcp-loopback.ts';
 import { registerMcpHttpRoutes } from './mcp/http.ts';
 import { auditRoute } from './routes/audit.ts';
+import { securityRoute } from './routes/security.ts';
 import { webhooksRoute } from './routes/webhooks.ts';
 import { identitiesRoute } from './routes/identities.ts';
 import { delegationsRoute } from './routes/delegations.ts';
@@ -145,6 +146,7 @@ export function createApp(options: AppOptions = {}): Hono {
       : tasksRoute,
   );
   app.route('/v1/audit', auditRoute);
+  app.route('/v1/security', securityRoute);
   app.route('/v1/webhooks', webhooksRoute);
 
   if (options.uiEnabled ?? config.uiEnabled) {

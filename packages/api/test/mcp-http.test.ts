@@ -226,7 +226,7 @@ describe('MCP HTTP 工具', () => {
         && packageReadme.includes('task_list_children(parentTaskId, limit?, cursor?)'),
       typedApproval: /approval.*action.*expiresAt|kind.*approval/s.test(docs),
       decide: docs.includes('task_decide'),
-      securityToolCount: /25\s+tools/i.test(security),
+      securityToolCount: /26\s+tools/i.test(security),
       readChildren: /read[^\n]*task_list_children|task_list_children[^\n]*read/i.test(security),
       containedDecision: /contained[^\n]*task_decide|task_decide[^\n]*contained/i.test(security),
     }).toEqual({
@@ -257,14 +257,14 @@ describe('MCP HTTP 工具', () => {
       optInDefaultDisabled: /TASK_LEASES_ENABLED[\s\S]{0,160}(default|默认)[\s\S]{0,80}(false|关闭)|(?:default|默认)[\s\S]{0,80}(false|关闭)[\s\S]{0,160}TASK_LEASES_ENABLED/i.test(docs),
       // #251 保密句迁到 MCP README 并改为 "opaque bearer is never listed..."；保留原 leaseToken 邻近断言并兼容新文案
       bearerSecrecy: /leaseToken[\s\S]{0,160}(never|only|仅|不)[\s\S]{0,160}(bearer|token)|(?:bearer|token)[\s\S]{0,160}(never|only|仅|不)[\s\S]{0,160}leaseToken|opaque\s+bearer[\s\S]{0,80}never[\s\S]{0,80}(listed|rendered|logged)/i.test(docs),
-      securityTwentyFiveTools: /25\s+tools/i.test(security),
+      securityTwentySixTools: /26\s+tools/i.test(security),
       securityContainedLeases: ['task_claim', 'task_renew', 'task_release'].every((tool) => new RegExp(`contained[^\\n]*${tool}|${tool}[^\\n]*contained`, 'i').test(security)),
     }).toEqual({
       rootSignatures: true,
       packageSignatures: true,
       optInDefaultDisabled: true,
       bearerSecrecy: true,
-      securityTwentyFiveTools: true,
+      securityTwentySixTools: true,
       securityContainedLeases: true,
     });
   });
@@ -302,6 +302,7 @@ describe('MCP HTTP 工具', () => {
       'task_claim',
       'task_renew',
       'task_release',
+      'security_checks',
     ].sort());
   });
 
@@ -355,7 +356,7 @@ describe('MCP HTTP 工具', () => {
     const body = (await readMcpJson(res)) as {
       result?: { tools?: unknown[] };
     };
-    expect(body.result?.tools?.length).toBe(25);
+    expect(body.result?.tools?.length).toBe(26);
   });
 
   test('mail_list_identities 无状态直连：连续两请求无 session 头各自成功', async () => {
@@ -496,8 +497,7 @@ describe('MCP task_list/task_get 广播 outputSchema 契约', () => {
     const res = await mcpRequest(adminKey, 'tools/list');
     const body = (await readMcpJson(res)) as { result?: { tools?: Array<{ name: string; inputSchema?: JsonSchema; outputSchema?: JsonSchema }> } };
     const tools = body.result?.tools ?? [];
-    const create = tools.find((tool) => tool.name === 'task_create');
-    const decide = tools.find((tool) => tool.name === 'task_decide');
+    const create = tools.find((tool) => tool.name === 'task_create');    const decide = tools.find((tool) => tool.name === 'task_decide');
     const get = tools.find((tool) => tool.name === 'task_get');
     expect(create?.inputSchema?.properties).toHaveProperty('kind');
     expect(create?.inputSchema?.properties).toHaveProperty('approval');

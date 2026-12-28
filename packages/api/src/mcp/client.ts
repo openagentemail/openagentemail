@@ -508,6 +508,10 @@ export class OpenAgentEmailClient {
     );
   }
 
+  async securityChecks(): Promise<unknown> {
+    return this.request<unknown>("GET", "/v1/security/checks");
+  }
+
   async listIdentities(): Promise<Identity[]> {
     const data = await this.request<{ identities: Identity[] }>(
       "GET",

@@ -407,6 +407,11 @@ export function listIdentities(): Identity[] {
   return load().map(({ tokenHash: _tokenHash, ...rest }) => rest);
 }
 
+/** Addresses of identities that actually hold an API token (never returns hashes). */
+export function listIdentityAddressesWithToken(): Set<string> {
+  return new Set(load().filter((i) => typeof i.tokenHash === 'string' && i.tokenHash).map((i) => i.address));
+}
+
 export function findIdentity(address: string): Identity | undefined {
   load();
   return storeCache?.byAddress.get(address.toLowerCase());
