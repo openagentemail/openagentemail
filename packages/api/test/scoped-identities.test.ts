@@ -1392,6 +1392,103 @@ describe('Parent token rotation and existing child scopes', () => {
     }
   });
 
+  function setStoredScopes(address: string, scopes: string[]) {
+    const rows = JSON.parse(readFileSync(storeFile(), "utf8")) as
+      | Identity[]
+      | { identities: Identity[] };
+    const list = Array.isArray(rows) ? rows : rows.identities;
+    const row = list.find((i) => i.address === address)!;
+    row.scopes = scopes;
+    writeFileSync(storeFile(), JSON.stringify(rows));
+  }
+
+  test('cascade does not re-enable a child that holds an unsupported scope', async () => {
+    const parent = createIdentity({ scopes: readParent })!;
+    const address = parent.identity.address;
+    const child = createIdentity({ parentIdentity: address, scopes: ['read:messages'] })!;
+    setStoredScopes(child.identity.address, ['read:messages', 'future:scope']);
+    expect(findIdentity(child.identity.address)?.scopes).toEqual(['read:messages', 'future:scope']);
+    const blocked = await rotate(address, { scopes: ['read:messages'] });
+    expect(blocked.status).toBe(409);
+    expect(await blocked.json()).toEqual({
+      error: 'children_exceed_new_scopes',
+      children: [child.identity.address],
+    });
+    const cascaded = await rotate(address, { scopes: ['read:messages'], cascadeChildren: true });
+    expect(cascaded.status).toBe(200);
+    expect(await cascaded.json()).toMatchObject({ narrowedChildren: 1 });
+    expect(findIdentity(child.identity.address)?.scopes).toEqual([]);
+    const read = await app.request(
+      `/v1/messages?address=${encodeURIComponent(child.identity.address)}`,
+      { headers: authJson(child.token) },
+    );
+    expect(read.status).toBe(403);
+  });
+
+  test('parent whose preserved scopes include an unsupported scope grants nothing to children', async () => {
+    const parent = createIdentity({ scopes: readParent })!;
+    const address = parent.identity.address;
+    const child = createIdentity({ parentIdentity: address, scopes: ['read:messages'] })!;
+    setStoredScopes(address, ['read:messages', 'future:scope']);
+    const blocked = await rotate(address);
+    expect(blocked.status).toBe(409);
+    expect(await blocked.json()).toEqual({
+      error: 'children_exceed_new_scopes',
+      children: [child.identity.address],
+    });
+    expect(findIdentityByToken(parent.token)).toBeDefined();
+    const cascaded = await rotate(address, { cascadeChildren: true });
+    expect(cascaded.status).toBe(200);
+    expect(await cascaded.json()).toMatchObject({ narrowedChildren: 1 });
+    expect(findIdentity(child.identity.address)?.scopes).toEqual([]);
+  });
+
+  test('cascade strips prohibited child scopes like identities:create', async () => {
+    const parent = createIdentity({ scopes: ['identities:create', 'messages:send'] })!;
+    const address = parent.identity.address;
+    const child = createIdentity({ parentIdentity: address, scopes: ['messages:send'] })!;
+    setStoredScopes(child.identity.address, ['identities:create', 'messages:send']);
+    const blocked = await rotate(address, { scopes: ['identities:create'] });
+    expect(blocked.status).toBe(409);
+    expect(await blocked.json()).toEqual({
+      error: 'children_exceed_new_scopes',
+      children: [child.identity.address],
+    });
+    const cascaded = await rotate(address, { scopes: ['identities:create'], cascadeChildren: true });
+    expect(cascaded.status).toBe(200);
+    expect(await cascaded.json()).toMatchObject({ narrowedChildren: 1 });
+    expect(findIdentity(child.identity.address)?.scopes).toEqual([]);
+  });
+
+  test('unscoped parent detects and cascades unsupported child scopes', async () => {
+    const parent = createIdentity({})!;
+    const address = parent.identity.address;
+    const child = createIdentity({ parentIdentity: address, scopes: ['read:messages'] })!;
+    setStoredScopes(child.identity.address, ['read:messages', 'future:scope']);
+
+    // Preserved unscoped parent
+    const blockedPreserved = await rotate(address);
+    expect(blockedPreserved.status).toBe(409);
+    expect(await blockedPreserved.json()).toEqual({
+      error: 'children_exceed_new_scopes',
+      children: [child.identity.address],
+    });
+
+    // Explicit reset to unscoped (scopes: null)
+    const blockedReset = await rotate(address, { scopes: null });
+    expect(blockedReset.status).toBe(409);
+    expect(await blockedReset.json()).toEqual({
+      error: 'children_exceed_new_scopes',
+      children: [child.identity.address],
+    });
+
+    // Cascade clears the unsupported child to []
+    const cascaded = await rotate(address, { scopes: null, cascadeChildren: true });
+    expect(cascaded.status).toBe(200);
+    expect(await cascaded.json()).toMatchObject({ narrowedChildren: 1 });
+    expect(findIdentity(child.identity.address)?.scopes).toEqual([]);
+  });
+
   test('store and wrapper leave identities and delegations intact on conflict', async () => {
     const { createDelegation, findActiveDelegation } = await import('../src/lib/delegations.ts');
     const { rotateIdentityToken } = await import('../src/lib/identities.ts');

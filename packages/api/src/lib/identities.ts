@@ -677,12 +677,27 @@ export function rotateIdentityTokenDetailed(
 
   // Check preserved scopes too, since older stores may already contain broader grants.
   const effective = scopes === undefined ? identity.scopes : scopes;
+  const parentScoped = Array.isArray(effective);
   const cascade = !identity.parentIdentity && options?.cascadeChildren === true;
-  const affected = !identity.parentIdentity && Array.isArray(effective)
-    ? identities.filter((child) =>
-        child.parentIdentity === needle &&
-        (child.scopes === undefined || child.scopes.some((scope) => !effective.includes(scope))),
-      )
+  // A parent whose stored scopes contain an unsupported (e.g. newer-version) scope is
+  // denied every operation by the scope middleware, so it effectively grants nothing:
+  // any child that can still do something exceeds it.
+  const grantable: readonly string[] =
+    parentScoped && effective.every((scope) => isSupportedScope(scope))
+      ? effective
+      : [];
+  const hasUnsupported = (list: string[]) => list.some((scope) => !isSupportedScope(scope));
+  const affected = !identity.parentIdentity
+    ? identities.filter((child) => {
+        if (child.parentIdentity !== needle) return false;
+        if (child.scopes === undefined) return parentScoped;
+        if (hasUnsupported(child.scopes)) return true;
+        return child.scopes.some(
+          (scope) =>
+            !CHILD_GRANTABLE_SCOPES_SET.has(scope) ||
+            (parentScoped && !grantable.includes(scope)),
+        );
+      })
     : [];
   if (affected.length && !cascade) {
     return {
@@ -702,12 +717,20 @@ export function rotateIdentityTokenDetailed(
     else identity.scopes = [...scopes];
   }
   const narrowedChildren = [];
-  if (cascade && effective) {
+  if (cascade) {
     for (const child of affected) {
       const previous = child.scopes;
       child.scopes = previous === undefined
-        ? effective.filter((scope) => CHILD_GRANTABLE_SCOPES_SET.has(scope))
-        : previous.filter((scope) => effective.includes(scope));
+        ? grantable.filter((scope) => CHILD_GRANTABLE_SCOPES_SET.has(scope))
+        : hasUnsupported(previous)
+          // Dropping the unknown scope would lift the middleware's fail-closed deny and
+          // could re-enable the child; clearing keeps it denied.
+          ? []
+          : previous.filter(
+              (scope) =>
+                CHILD_GRANTABLE_SCOPES_SET.has(scope) &&
+                (!parentScoped || grantable.includes(scope)),
+            );
       narrowedChildren.push({
         address: child.address,
         ...(previous !== undefined ? { prevScopes: previous } : {}),

@@ -528,14 +528,17 @@ export const identitiesRoute = new Hono()
     const denied = requireAdmin(c);
     if (denied) return denied;
     const address = c.req.param('address').toLowerCase();
-    const existing = findIdentity(address);
-    if (!existing) return c.json({ error: 'not_found' }, 404);
+    if (!findIdentity(address)) return c.json({ error: 'not_found' }, 404);
 
     // Empty body preserves existing scopes (aligned with UI rotate).
     // Explicit {"scopes": null} resets to an unscoped full-permission token.
     let requestedScopes: string[] | null | undefined = undefined;
     let cascadeChildren = false;
     const text = await c.req.text();
+    // Re-read after the await: the identity may have been deleted (or deleted and
+    // recreated with a different parentIdentity) while the body was being read.
+    const existing = findIdentity(address);
+    if (!existing) return c.json({ error: 'not_found' }, 404);
     if (text.trim().length > 0) {
       let body: unknown;
       try {
