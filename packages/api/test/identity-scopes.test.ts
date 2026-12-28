@@ -999,6 +999,105 @@ describe('Issue #114: read-only API token scopes', () => {
       expect(await childDetail.json()).toEqual({ error: 'forbidden: token is scoped to another address' });
     });
 
+    test('a recreated address cannot read the previous identity’s send history', async () => {
+      const first = createIdentity({ localpart: 'history-reborn', scopes: ['messages:send'] })!;
+      const from = first.identity.address;
+      const oldId = await send(first.token, from);
+      const del = await app.request('/v1/identities/' + encodeURIComponent(from), {
+        method: 'DELETE',
+        headers: { authorization: 'Bearer ' + adminKey },
+      });
+      expect(del.status).toBe(200);
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      const second = createIdentity({ localpart: 'history-reborn', scopes: ['messages:send'] })!;
+      expect(second.identity.address).toBe(from);
+      expect(Date.parse(second.identity.createdAt)).toBeGreaterThan(Date.parse(first.identity.createdAt));
+      const headers = { authorization: 'Bearer ' + second.token };
+
+      const before = await app.request('/v1/send/history', { headers });
+      expect(before.status).toBe(200);
+      expect(((await before.json()) as { items: unknown[] }).items).toEqual([]);
+      const oldDetail = await app.request('/v1/send/history/' + oldId, { headers });
+      expect(oldDetail.status).toBe(404);
+
+      const newId = await send(second.token, from);
+      const after = await app.request('/v1/send/history', { headers });
+      expect(after.status).toBe(200);
+      const page = (await after.json()) as { items: { id: string }[] };
+      expect(page.items.map((row) => row.id)).toEqual([newId]);
+      const newDetail = await app.request('/v1/send/history/' + newId, { headers });
+      expect(newDetail.status).toBe(200);
+
+      // Admin still sees both incarnations.
+      const adminList = await app.request('/v1/send/history?address=' + encodeURIComponent(from), {
+        headers: { authorization: 'Bearer ' + adminKey },
+      });
+      expect(adminList.status).toBe(200);
+      const adminIds = ((await adminList.json()) as { items: { id: string }[] }).items.map((r) => r.id);
+      expect(adminIds).toContain(oldId);
+      expect(adminIds).toContain(newId);
+    });
+
+    test('ambiguous legacy row without senderCreatedAt or rateLimitAt fails closed for identity token', async () => {
+      const { appendSendLog } = await import('../src/lib/send-log.ts');
+      const id = createIdentity({ localpart: 'history-legacy-ambig', scopes: ['messages:send'] })!;
+      const from = id.identity.address;
+      const legacy = await appendSendLog({
+        from,
+        to: ['peer@example.net'],
+        subject: 'legacy-in-flight',
+        result: 'failed',
+        error: 'smtp_error',
+        failureKind: 'local',
+        source: 'api',
+        messageId: null,
+      });
+      const headers = { authorization: 'Bearer ' + id.token };
+      const list = await app.request('/v1/send/history', { headers });
+      expect(list.status).toBe(200);
+      expect(((await list.json()) as { items: { id: string }[] }).items.map((r) => r.id)).not.toContain(legacy.id);
+      const detail = await app.request('/v1/send/history/' + legacy.id, { headers });
+      expect(detail.status).toBe(404);
+      // Admin can still read the legacy row
+      const adminDetail = await app.request('/v1/send/history/' + legacy.id, {
+        headers: { authorization: 'Bearer ' + adminKey },
+      });
+      expect(adminDetail.status).toBe(200);
+    });
+
+    test('same-millisecond delete and recreate still isolates send history via incarnationId', async () => {
+      const fixedIso = '2026-12-28T00:00:00.123Z';
+      const origToISOString = Date.prototype.toISOString;
+      Date.prototype.toISOString = () => fixedIso;
+      let first: NonNullable<ReturnType<typeof createIdentity>>;
+      let second: NonNullable<ReturnType<typeof createIdentity>>;
+      let oldId: string;
+      try {
+        first = createIdentity({ localpart: 'history-same-ms', scopes: ['messages:send'] })!;
+        Date.prototype.toISOString = origToISOString;
+        oldId = await send(first.token, first.identity.address);
+        const del = await app.request('/v1/identities/' + encodeURIComponent(first.identity.address), {
+          method: 'DELETE',
+          headers: { authorization: 'Bearer ' + adminKey },
+        });
+        expect(del.status).toBe(200);
+        Date.prototype.toISOString = () => fixedIso;
+        second = createIdentity({ localpart: 'history-same-ms', scopes: ['messages:send'] })!;
+      } finally {
+        Date.prototype.toISOString = origToISOString;
+      }
+      expect(second.identity.createdAt).toBe(first.identity.createdAt);
+      expect(second.identity.incarnationId).toBeDefined();
+      expect(second.identity.incarnationId).not.toBe(first.identity.incarnationId);
+
+      const headers = { authorization: 'Bearer ' + second.token };
+      const list = await app.request('/v1/send/history', { headers });
+      expect(list.status).toBe(200);
+      expect(((await list.json()) as { items: unknown[] }).items).toEqual([]);
+      const detail = await app.request('/v1/send/history/' + oldId, { headers });
+      expect(detail.status).toBe(404);
+    });
+
     test('empty scopes deny both history endpoints', async () => {
       const sender = createIdentity({ localpart: 'history-empty', scopes: [] })!;
       for (const path of ['/v1/send/history', '/v1/send/history/snd_test']) {

@@ -84,12 +84,32 @@ export type SendLogRecord = {
   idempotencyKeyHash?: string;
   /** 校验后发信 body 的指纹（sha256）。与 idempotencyKeyHash 成对出现。 */
   requestHash?: string;
+  /**
+   * createdAt of the sender identity that authorized the send, captured before
+   * SMTP. Binds the row to one incarnation of the from address. Absent on old rows.
+   */
+  senderCreatedAt?: string;
+  /** Unique incarnation ID of the sender identity. Absent on old rows. */
+  senderIncarnationId?: string;
 };
 
 export type SendLogQuery = {
   address?: string;
   cursor?: string;
   limit: SendLogLimit;
+  /**
+   * Keep only rows sent at or after this epoch-ms instant. Used to hide rows
+   * written by an earlier identity that held the same address.
+   */
+  notBeforeMs?: number;
+  /**
+   * Current incarnation of the queried identity (its createdAt). Rows that
+   * recorded a different senderCreatedAt are hidden; rows without it fall back
+   * to the notBeforeMs comparison.
+   */
+  incarnation?: string;
+  /** Unique incarnation ID of the queried identity (preferred over createdAt). */
+  incarnationId?: string;
 };
 
 export type SendLogPage = {
@@ -263,6 +283,11 @@ function parseRecord(raw: unknown): SendLogRecord | null {
   };
   if (typeof row.error === 'string' && row.error) record.error = row.error;
   if (row.autoReply === true) record.autoReply = true;
+  const senderCreatedAt = acceptedRateLimitAt(row.senderCreatedAt);
+  if (senderCreatedAt) record.senderCreatedAt = senderCreatedAt;
+  if (typeof row.senderIncarnationId === 'string' && /^[0-9a-f]{32}$/.test(row.senderIncarnationId)) {
+    record.senderIncarnationId = row.senderIncarnationId;
+  }
   // 只认两种分类。别的值丢掉该字段，不因此拒掉整行。成功行和额度拒绝行也不留。
   if (
     record.result === 'failed' &&
@@ -853,6 +878,10 @@ export type AppendSendLogInput = {
    * 飞行中的身份被删或换成另一任时，发送本身仍落盘。
    */
   keepIdempotencyHashes?: () => boolean;
+  /** Sender identity createdAt captured when the send was authorized. */
+  senderCreatedAt?: string;
+  /** Unique incarnation ID of the sender identity. */
+  senderIncarnationId?: string;
 };
 
 /** 每身份每限流窗口最多落 1 条 rate_limited；窗口内后续 429 不落盘。 */
@@ -913,6 +942,11 @@ export function appendSendLog(input: AppendSendLogInput): Promise<SendLogRecord>
     const rateLimitAt = holdsHourlySlot ? acceptedRateLimitAt(input.rateLimitAt) : undefined;
     if (rateLimitAt) record.rateLimitAt = rateLimitAt;
     if (input.autoReply === true) record.autoReply = true;
+    const senderCreatedAt = acceptedRateLimitAt(input.senderCreatedAt);
+    if (senderCreatedAt) record.senderCreatedAt = senderCreatedAt;
+    if (typeof input.senderIncarnationId === 'string' && /^[0-9a-f]{32}$/.test(input.senderIncarnationId)) {
+      record.senderIncarnationId = input.senderIncarnationId;
+    }
     // 只落哈希。调用方在连接类失败和额度拒绝时不传，避免重启把已放开的键当成已完成。
     // 身份是否仍是占位时那一任，和 sentAt 在同一次同步里决定，避免落盘前被换掉。
     const idempotencyKeyHash = acceptedSha256Hex(input.idempotencyKeyHash);
@@ -953,11 +987,31 @@ export function querySendLog(query: SendLogQuery): Promise<SendLogPage> {
     const now = nowMs();
     const records = loadRecordsOrThrow();
     const cutoff = retentionCutoffMs(now);
+    // clipEmail would shorten an over-long address and could then match a
+    // different, shorter sender. Stored senders are clipped, so an over-long
+    // address can never be a stored sender: match nothing.
+    const overLong = !!query.address && query.address.trim().length > SEND_LOG_EMAIL_MAX_LEN;
     const address = query.address ? clipEmail(query.address) : undefined;
+    const notBefore = query.notBeforeMs;
+    const incarnation = query.incarnation;
+    const incarnationId = query.incarnationId;
     const rows = records
       .filter((row) => {
+        if (overLong) return false;
         const t = Date.parse(row.sentAt);
         if (!Number.isFinite(t) || t < cutoff || t > now) return false;
+        if (incarnationId !== undefined) {
+          if (row.senderIncarnationId !== incarnationId) return false;
+        } else if (incarnation !== undefined && row.senderCreatedAt !== undefined) {
+          if (row.senderCreatedAt !== incarnation) return false;
+        } else if (notBefore !== undefined) {
+          // Legacy rows have no senderCreatedAt, and sentAt is only the append
+          // time (which can fall after a recreation while SMTP was in flight).
+          // Require a valid pre-SMTP admission timestamp (rateLimitAt); fail
+          // closed when neither senderCreatedAt nor rateLimitAt is present.
+          const admitted = row.rateLimitAt ? Date.parse(row.rateLimitAt) : Number.NaN;
+          if (!Number.isFinite(admitted) || Math.min(admitted, t) < notBefore) return false;
+        }
         if (address && row.from !== address) return false;
         return true;
       })
