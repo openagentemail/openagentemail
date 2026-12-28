@@ -382,11 +382,14 @@ function handleRefresh(
     clientId,
   });
   if (!rotated.ok) {
-    // 取舍①：not_found 不落盘；expired / grant_missing / aud|client_mismatch 可归因仍记
+    // 取舍①：not_found 不落盘；reused / expired / grant_missing / aud|client_mismatch 可归因仍记
     if (rotated.reason !== 'not_found') {
       oauthAudit(c, {
         event: 'oauth.token.refresh',
         clientId,
+        ...(rotated.reason === 'reused'
+          ? { grantId: rotated.grantId, address: rotated.address }
+          : {}),
         outcome: 'denied',
       });
     }

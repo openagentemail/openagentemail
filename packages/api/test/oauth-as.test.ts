@@ -311,21 +311,6 @@ describe('完整授权流', () => {
     };
     expect(next.refresh_token).not.toBe(tokens.refresh_token);
 
-    // 旧 refresh 重放拒
-    const oldReplay = await app.request('http://localhost/oauth/token', {
-      method: 'POST',
-      headers: { 'content-type': 'application/x-www-form-urlencoded' },
-      body: new URLSearchParams({
-        grant_type: 'refresh_token',
-        refresh_token: tokens.refresh_token,
-        client_id: CLIENT_ID,
-        resource: RESOURCE,
-      }),
-    });
-    expect(oldReplay.status).toBe(400);
-    const oldBody = (await oldReplay.json()) as { error_description?: string };
-    expect(oldBody.error_description).toBe('refresh token invalid or expired');
-
     // revoke：无 client_id / 错 client_id 不删仍 200；对的才删
     const noClient = await app.request('http://localhost/oauth/revoke', {
       method: 'POST',
@@ -983,5 +968,171 @@ describe('Dashboard 授权管理吊销', () => {
     (config.allDomains as Set<string>).delete('secondary.example');
     const idx = config.extraDomains.indexOf('secondary.example');
     if (idx !== -1) config.extraDomains.splice(idx, 1);
+  });
+});
+
+describe('OAuth refresh token reuse detection (#31)', () => {
+  test('replaying a rotated refresh token revokes the entire grant and writes a denied audit record', async () => {
+    const app = makeApp();
+    const { identity } = createIdentity({ localpart: 'oauth-reuse' })!;
+    const cookie = await loginCookie(app);
+    const { q, verifier } = authQuery();
+    const approved = await app.request('http://localhost/ui/oauth/authorize', {
+      method: 'POST',
+      headers: {
+        cookie,
+        origin: 'http://localhost',
+        'content-type': 'application/x-www-form-urlencoded',
+      },
+      body: new URLSearchParams({
+        client_id: CLIENT_ID,
+        redirect_uri: REDIRECT,
+        code_challenge: q.get('code_challenge')!,
+        resource: RESOURCE,
+        identity_mode: 'existing',
+        address: identity.address,
+        decision: 'approve',
+      }),
+    });
+    const code = redirectFromHandoffHtml(await approved.text()).searchParams.get('code')!;
+    const tokenRes = await app.request('http://localhost/oauth/token', {
+      method: 'POST',
+      headers: { 'content-type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({
+        grant_type: 'authorization_code',
+        code,
+        redirect_uri: REDIRECT,
+        client_id: CLIENT_ID,
+        code_verifier: verifier,
+        resource: RESOURCE,
+      }),
+    });
+    expect(tokenRes.status).toBe(200);
+    const initial = (await tokenRes.json()) as { access_token: string; refresh_token: string };
+
+    // Rotate once: R1 -> (A2, R2)
+    const refreshed = await app.request('http://localhost/oauth/token', {
+      method: 'POST',
+      headers: { 'content-type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({
+        grant_type: 'refresh_token',
+        refresh_token: initial.refresh_token,
+        client_id: CLIENT_ID,
+        resource: RESOURCE,
+      }),
+    });
+    expect(refreshed.status).toBe(200);
+    const next = (await refreshed.json()) as { access_token: string; refresh_token: string };
+
+    // Verify A2 works before reuse
+    const mcpBefore = await app.request('http://localhost/mcp', {
+      method: 'POST',
+      headers: {
+        authorization: `Bearer ${next.access_token}`,
+        'content-type': 'application/json',
+        accept: 'application/json, text/event-stream',
+      },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 10, method: 'tools/list' }),
+    });
+    expect(mcpBefore.status).toBe(200);
+
+    // Replaying R1 with an unrelated client_id must NOT revoke the grant
+    const wrongClientReplay = await app.request('http://localhost/oauth/token', {
+      method: 'POST',
+      headers: { 'content-type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({
+        grant_type: 'refresh_token',
+        refresh_token: initial.refresh_token,
+        client_id: 'http://127.0.0.1:9/other-client.json',
+        resource: RESOURCE,
+      }),
+    });
+    expect(wrongClientReplay.status).toBe(400);
+    const mcpStillAlive = await app.request('http://localhost/mcp', {
+      method: 'POST',
+      headers: {
+        authorization: `Bearer ${next.access_token}`,
+        'content-type': 'application/json',
+        accept: 'application/json, text/event-stream',
+      },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 101, method: 'tools/list' }),
+    });
+    expect(mcpStillAlive.status).toBe(200);
+
+        // Replay old refresh token R1 -> externally identical invalid_grant 400
+    const replay = await app.request('http://localhost/oauth/token', {
+      method: 'POST',
+      headers: { 'content-type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({
+        grant_type: 'refresh_token',
+        refresh_token: initial.refresh_token,
+        client_id: CLIENT_ID,
+        resource: RESOURCE,
+      }),
+    });
+    expect(replay.status).toBe(400);
+    const replayBody = (await replay.json()) as { error?: string; error_description?: string };
+    expect(replayBody.error).toBe('invalid_grant');
+    expect(replayBody.error_description).toBe('refresh token invalid or expired');
+
+    // Entire grant is revoked: new access token A2 is 401 and new refresh token R2 is 400
+    const mcpAfter = await app.request('http://localhost/mcp', {
+      method: 'POST',
+      headers: {
+        authorization: `Bearer ${next.access_token}`,
+        'content-type': 'application/json',
+        accept: 'application/json, text/event-stream',
+      },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 11, method: 'tools/list' }),
+    });
+    expect(mcpAfter.status).toBe(401);
+
+    const r2Attempt = await app.request('http://localhost/oauth/token', {
+      method: 'POST',
+      headers: { 'content-type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({
+        grant_type: 'refresh_token',
+        refresh_token: next.refresh_token,
+        client_id: CLIENT_ID,
+        resource: RESOURCE,
+      }),
+    });
+    expect(r2Attempt.status).toBe(400);
+
+    // Audit record written for reuse with grantId + address + clientId + outcome: denied
+    const auditRes = await app.request('http://localhost/v1/audit/events?event=oauth.token.refresh&limit=20', {
+      headers: { authorization: `Bearer ${adminKey}` },
+    });
+    expect(auditRes.status).toBe(200);
+    const auditBody = (await auditRes.json()) as {
+      events: Array<{ outcome: string; grantId?: string; address?: string; clientId?: string }>;
+    };
+    const denied = auditBody.events.filter(
+      (e) => e.outcome === 'denied' && e.address === identity.address && e.clientId === CLIENT_ID && e.grantId,
+    );
+    expect(denied.length).toBe(1);
+
+    // Replaying R1 a second time after revocation does not amplify audit writes
+    const replay2 = await app.request('http://localhost/oauth/token', {
+      method: 'POST',
+      headers: { 'content-type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({
+        grant_type: 'refresh_token',
+        refresh_token: initial.refresh_token,
+        client_id: CLIENT_ID,
+        resource: RESOURCE,
+      }),
+    });
+    expect(replay2.status).toBe(400);
+    const auditRes2 = await app.request('http://localhost/v1/audit/events?event=oauth.token.refresh&limit=20', {
+      headers: { authorization: `Bearer ${adminKey}` },
+    });
+    const auditBody2 = (await auditRes2.json()) as {
+      events: Array<{ outcome: string; grantId?: string; address?: string; clientId?: string }>;
+    };
+    const denied2 = auditBody2.events.filter(
+      (e) => e.outcome === 'denied' && e.address === identity.address && e.clientId === CLIENT_ID && e.grantId,
+    );
+    expect(denied2.length).toBe(1);
   });
 });
