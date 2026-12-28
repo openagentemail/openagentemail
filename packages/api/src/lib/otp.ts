@@ -1666,17 +1666,18 @@ export function bodyAlnumCueWindows(text: string): string[] {
   const re = new RegExp(BODY_CUE_WINDOW_SOURCE, 'giu');
   let start = -1;
   let end = -1;
-  const isWindowAlnum = (ch: string | undefined) => !!ch && /[A-Za-z0-9\uFF10-\uFF19\uFF21-\uFF3A\uFF41-\uFF5A]/.test(ch);
+  const isWindowTokenChar = (ch: string | undefined) =>
+    !!ch && /[A-Za-z0-9\uFF10-\uFF19\uFF21-\uFF3A\uFF41-\uFF5A\-–—./\u2010\u2011\uFF0D\uFF0E\uFF0F:：_＿]/.test(ch);
   for (const m of text.matchAll(re)) {
     let wStart = Math.max(0, (m.index ?? 0) - ALNUM_BODY_CUE_WINDOW);
     let wEnd = Math.min(text.length, (m.index ?? 0) + m[0].length + ALNUM_BODY_CUE_WINDOW);
-    // Trim tokens cut across a window boundary so partial fragments are not
-    // matched as standalone OTPs and out-of-window tokens are not pulled in.
-    if (wStart > 0 && isWindowAlnum(text[wStart - 1]) && isWindowAlnum(text[wStart])) {
-      while (wStart < wEnd && isWindowAlnum(text[wStart])) wStart++;
+    // Trim tokens (including tight-delimited groups like AB-12-CD) cut across a
+    // window boundary so partial fragments are not matched as standalone OTPs.
+    if (wStart > 0 && isWindowTokenChar(text[wStart - 1]) && isWindowTokenChar(text[wStart])) {
+      while (wStart < wEnd && isWindowTokenChar(text[wStart])) wStart++;
     }
-    if (wEnd < text.length && isWindowAlnum(text[wEnd - 1]) && isWindowAlnum(text[wEnd])) {
-      while (wEnd > wStart && isWindowAlnum(text[wEnd - 1])) wEnd--;
+    if (wEnd < text.length && isWindowTokenChar(text[wEnd - 1]) && isWindowTokenChar(text[wEnd])) {
+      while (wEnd > wStart && isWindowTokenChar(text[wEnd - 1])) wEnd--;
     }
     if (start === -1) {
       start = wStart;
@@ -1800,58 +1801,102 @@ const SENTENCE_BREAK_AFTER_ALNUM = new RegExp(
   'g',
 );
 
-function mergeOtpCodes(numeric: string[], alnum: string[], contextText: string): string[] {
-  const numbers = new Set(numeric);
-  const seen = new Set<string>(numeric);
-  const extra: string[] = [];
-  for (const candidate of alnum) {
-    const form = isProseWithNumber(candidate) ? trimSentenceTail(candidate) : candidate;
-    if (form !== candidate && (!isDisplayableAlnumCode(form) || !hasMinAlnumLength(form))) continue;
-    if (
-      seen.has(form) ||
-      isCueOnlyPhrase(form) ||
-      isCompactDuration(form) ||
-      isProseWithNumber(form) ||
-      hasNumericOtpWithProse(form, numbers)
-    ) continue;
-    seen.add(form);
-    extra.push(form);
-  }
-  // Suppress continuous fragments that are sub-parts of an accepted delimited
-  // alnum code (e.g. A1B2 / C3D4 when A1B2-C3D4 is already extracted).
-  const delimitedParts = new Set<string>();
-  for (const code of extra) {
-    const parts = code.split(DELIMITED_PART_SPLIT_RE).filter(Boolean);
-    if (parts.length >= 2) {
-      for (const part of parts) delimitedParts.add(part);
+interface SpanCandidate {
+  form: string;
+  start: number;
+  end: number;
+}
+
+function trimLeadingColonCue(form: string): { form: string; offset: number } {
+  const m = /^([A-Za-z\uFF21-\uFF3A\uFF41-\uFF5A]+[:：])(.+)$/.exec(form);
+  if (!m) return { form, offset: 0 };
+  const prefix = m[1]!;
+  const word = prefix.slice(0, -1).normalize('NFKC').toLowerCase();
+  if (!OTP_WORDS.has(word)) return { form, offset: 0 };
+  return { form: m[2]!, offset: prefix.length };
+}
+
+function collectBodyAlnumCandidates(texts: string[], numbers: Set<string>): string[] {
+  const accepted: string[] = [];
+  const seen = new Set<string>(numbers);
+  for (const rawText of new Set(texts.filter(Boolean))) {
+    for (const window of bodyAlnumCueWindows(rawText)) {
+      if (!hasStrongOtpCue(window)) continue;
+      const rawHits: SpanCandidate[] = [];
+      const pushHit = (rawForm: string, start: number, end: number) => {
+        if (!isMetaAlnumOtpForm(rawForm) || !isDisplayableAlnumCode(rawForm)) return;
+        let form = rawForm;
+        let s = start;
+        let e = end;
+        if (isProseWithNumber(form)) {
+          const colonTrimmed = trimLeadingColonCue(form);
+          if (colonTrimmed.offset > 0) {
+            form = colonTrimmed.form;
+            s += colonTrimmed.offset;
+          }
+          if (isProseWithNumber(form)) {
+            const trimmed = trimSentenceTail(form);
+            if (trimmed !== form) {
+              e = s + trimmed.length;
+              form = trimmed;
+            }
+          }
+        }
+        if (form !== rawForm && (!isDisplayableAlnumCode(form) || !hasMinAlnumLength(form))) return;
+        if (
+          isCueOnlyPhrase(form) ||
+          isCompactDuration(form) ||
+          isProseWithNumber(form) ||
+          hasNumericOtpWithProse(form, numbers)
+        ) {
+          return;
+        }
+        rawHits.push({ form, start: s, end: e });
+      };
+      collectMetaAlnumForms(window, (form, start, end) => pushHit(form, start, end));
+      const { normalized, map } = nfkcWithSourceMap(window);
+      if (normalized !== window) {
+        collectMetaAlnumForms(normalized, (_form, start, end) => {
+          const sourceStart = map[start]!;
+          const sourceEnd = end < normalized.length ? map[end]! : window.length;
+          pushHit(window.slice(sourceStart, sourceEnd), sourceStart, sourceEnd);
+        });
+      }
+      // O(N) interval containment: suppress continuous sub-fragments contained
+      // inside an accepted delimited candidate in the same window.
+      const delimitedSpans = rawHits.filter(
+        (h) => h.form.split(DELIMITED_PART_SPLIT_RE).filter(Boolean).length >= 2,
+      );
+      for (const hit of rawHits) {
+        const isDelimited = hit.form.split(DELIMITED_PART_SPLIT_RE).filter(Boolean).length >= 2;
+        if (
+          !isDelimited &&
+          delimitedSpans.some((d) => hit.start >= d.start && hit.end <= d.end && (hit.start > d.start || hit.end < d.end))
+        ) {
+          continue;
+        }
+        if (!seen.has(hit.form)) {
+          seen.add(hit.form);
+          accepted.push(hit.form);
+        }
+      }
     }
   }
-  const dedupedExtra =
-    delimitedParts.size === 0
-      ? extra
-      : extra.filter((code) => {
-          if (code.split(DELIMITED_PART_SPLIT_RE).filter(Boolean).length >= 2) return true;
-          if (!delimitedParts.has(code)) return true;
-          // Keep if the continuous code also occurs standalone outside any delimited form.
-          const standalone = new RegExp(
-            `(?<![${META_ALNUM_CHAR}][-–—./\\u2010\\u2011\\uFF0D\\uFF0E\\uFF0F:：_＿])` +
-              `${META_ALNUM_BOUND_LEFT}${escapeRegExpLiteral(code)}${META_ALNUM_BOUND_RIGHT}` +
-              `(?![-–—./\\u2010\\u2011\\uFF0D\\uFF0E\\uFF0F:：_＿][${META_ALNUM_CHAR}])`,
-          );
-          return standalone.test(contextText);
-        });
-  return [...numeric, ...dedupedExtra];
+  return accepted;
 }
 
 export function extractOtp(text: string, html?: string): OtpExtraction {
   const plainText = text.trim();
   const htmlText = html ? htmlToText(html) : '';
-  const effectiveText = [plainText, htmlText].filter(Boolean).join('\n');
+  const distinctParts = plainText && htmlText && plainText === htmlText
+    ? [plainText]
+    : [plainText, htmlText].filter(Boolean);
+  const effectiveText = distinctParts.join('\n');
   const { codes, links } = extractNumericOtp(effectiveText, html);
-  // Bare URLs can carry both a cue and a code-shaped path segment
-  // (https://example.com/code/AB12); they are links, not OTP candidates.
-  // Also break sentence-ending ". " after alnum so tight-delimited matchers
-  // do not swallow a following word ("ABC-123. Please do not share.").
+  // Replace bare URLs with length-preserving newlines so URL path segments
+  // are excluded and single-char space matchers cannot bridge across a URL.
+  // Replace sentence-ending ". " with length-preserving ".\n" + spaces so
+  // the 160-char cue window distance is never compressed.
   const prepareForAlnum = (value: string) => {
     const spans = [...bareUrlSpans(value)];
     let stripped = value;
@@ -1859,19 +1904,19 @@ export function extractOtp(text: string, html?: string): OtpExtraction {
       let out = '';
       let cursor = 0;
       for (const span of spans) {
-        out += value.slice(cursor, span.start) + ' '.repeat(span.end - span.start);
+        out += value.slice(cursor, span.start) + '\n'.repeat(span.end - span.start);
         cursor = span.end;
       }
       stripped = out + value.slice(cursor);
     }
-    return stripped.replace(SENTENCE_BREAK_AFTER_ALNUM, '$1\n');
+    return stripped.replace(SENTENCE_BREAK_AFTER_ALNUM, (m, dot: string) =>
+      dot + '\n' + ' '.repeat(Math.max(0, m.length - dot.length - 1)),
+    );
   };
-  const alnum = extractBodyAlnumCodes(
-    prepareForAlnum(effectiveText),
-    prepareForAlnum(plainText),
-    prepareForAlnum(htmlText),
-  );
-  return { codes: mergeOtpCodes(codes, alnum, prepareForAlnum(effectiveText)), links };
+  const preparedTexts = distinctParts.map(prepareForAlnum);
+  if (distinctParts.length > 1) preparedTexts.unshift(prepareForAlnum(effectiveText));
+  const extra = collectBodyAlnumCandidates(preparedTexts, new Set(codes));
+  return { codes: [...codes, ...extra], links };
 }
 
 /** All body links for the human UI, independent of OTP intent matching. */

@@ -1147,6 +1147,11 @@ describe('extractOtp alphanumeric codes', () => {
     expect(extractOtp('Your code expires in 10MIN').codes).toEqual([]);
     expect(extractOtp('Code: AB12. 30 seconds remaining').codes).toEqual(['AB12']);
     expect(extractOtp('Your code is A1B2. Backup code: A1B2-C3D4').codes).toEqual(['A1B2', 'A1B2-C3D4']);
+    expect(extractOtp('Your code is A1B2 - C3D4').codes).toEqual(['A1B2 - C3D4']);
+    expect(extractOtp('Your code:AB:12').codes).toEqual(['AB:12']);
+    expect(extractOtp('Code: A 1 https://example.com B 2').codes).toEqual([]);
+    expect(extractOtp('Your code has expired.' + ' '.repeat(250) + 'Reference: ZX91').codes).toEqual([]);
+    expect(extractOtp('code ' + 'x'.repeat(153) + ' AB-12-CD').codes).toEqual([]);
     expect(extractOtp('验证码Ａ１Ｂ２').codes).toEqual(['Ａ１Ｂ２']);
   });
 
