@@ -1130,9 +1130,6 @@ describe('OAuth refresh token reuse detection (#31)', () => {
     const auditBody2 = (await auditRes2.json()) as {
       events: Array<{ outcome: string; grantId?: string; address?: string; clientId?: string }>;
     };
-    const denied2 = auditBody2.events.filter(
-      (e) => e.outcome === 'denied' && e.address === identity.address && e.clientId === CLIENT_ID && e.grantId,
-    );
-    expect(denied2.length).toBe(1);
+    expect(auditBody2.events).toEqual(auditBody.events);
   });
 });

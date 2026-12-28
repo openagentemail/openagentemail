@@ -676,7 +676,8 @@ export type RotateRefreshResult =
         | 'expired'
         | 'grant_missing'
         | 'aud_mismatch'
-        | 'client_mismatch';
+        | 'client_mismatch'
+        | 'used_refresh_cap';
     }
   | {
       ok: false;
@@ -770,43 +771,18 @@ export function rotateRefreshToken(
     }
   }
 
-  // 校验全过：原子删除旧 refresh、记入有界 usedRefresh 墓碑表并签发
-  delete data.refresh[hash];
+  // 校验全过：先清理过期/孤儿墓碑；若达全局上限则拒绝继续轮换（不误删他客授权，也不丢弃未过期重放保护）
   if (!data.usedRefresh) data.usedRefresh = {};
   for (const [h, u] of Object.entries(data.usedRefresh)) {
     if (u.expiresAt <= now || !data.grants[u.grantId]) {
       delete data.usedRefresh[h];
     }
   }
-  delete data.usedRefresh[hash];
-  while (Object.keys(data.usedRefresh).length >= USED_REFRESH_CAP) {
-    const oldestKey = Object.keys(data.usedRefresh)[0];
-    if (!oldestKey) break;
-    const oldest = data.usedRefresh[oldestKey]!;
-    if (oldest.grantId !== row.grantId && data.grants[oldest.grantId]) {
-      // Fail-closed under cap pressure: revoke the evicted grant rather than
-      // silently dropping reuse protection for an active grant.
-      const evictGrantId = oldest.grantId;
-      delete data.grants[evictGrantId];
-      for (const [h, r] of Object.entries(data.codes)) {
-        if (r.grantId === evictGrantId) delete data.codes[h];
-      }
-      for (const [h, r] of Object.entries(data.access)) {
-        if (r.grantId === evictGrantId) {
-          delete data.access[h];
-          recordPrunedAccessHash(h);
-        }
-      }
-      for (const [h, r] of Object.entries(data.refresh)) {
-        if (r.grantId === evictGrantId) delete data.refresh[h];
-      }
-      for (const [h, r] of Object.entries(data.usedRefresh)) {
-        if (r.grantId === evictGrantId) delete data.usedRefresh[h];
-      }
-    } else {
-      delete data.usedRefresh[oldestKey];
-    }
+  if (!(hash in data.usedRefresh) && Object.keys(data.usedRefresh).length >= USED_REFRESH_CAP) {
+    return { ok: false, reason: 'used_refresh_cap' };
   }
+  // 原子删除旧 refresh、记入有界 usedRefresh 墓碑表并签发
+  delete data.refresh[hash];
   data.usedRefresh[hash] = {
     grantId: row.grantId,
     address: row.address,
