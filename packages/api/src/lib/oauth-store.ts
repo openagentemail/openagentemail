@@ -62,6 +62,7 @@ export type OAuthUsedRefresh = {
 };
 
 export const USED_REFRESH_CAP = 10_000;
+export const USED_REFRESH_PER_GRANT_CAP = 1_000;
 
 type OAuthStoreFile = {
   grants: Record<string, OAuthGrant>;
@@ -778,8 +779,15 @@ export function rotateRefreshToken(
       delete data.usedRefresh[h];
     }
   }
-  if (!(hash in data.usedRefresh) && Object.keys(data.usedRefresh).length >= USED_REFRESH_CAP) {
-    return { ok: false, reason: 'used_refresh_cap' };
+  if (!(hash in data.usedRefresh)) {
+    const entries = Object.values(data.usedRefresh);
+    let grantUsedCount = 0;
+    for (const entry of entries) {
+      if (entry.grantId === row.grantId) grantUsedCount++;
+    }
+    if (grantUsedCount >= USED_REFRESH_PER_GRANT_CAP || entries.length >= USED_REFRESH_CAP) {
+      return { ok: false, reason: 'used_refresh_cap' };
+    }
   }
   // 原子删除旧 refresh、记入有界 usedRefresh 墓碑表并签发
   delete data.refresh[hash];
