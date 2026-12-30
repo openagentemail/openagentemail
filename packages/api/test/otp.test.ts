@@ -1171,6 +1171,13 @@ describe('extractOtp alphanumeric codes', () => {
     }
   });
 
+  test('rejected letter-only delimited code does not publish its fragments', () => {
+    expect(extractOtp('Code: ABCD-EFGH-IJKL').codes).toEqual([]);
+    expect(extractBodyAlnumCodes('Code: ABCD-EFGH-IJKL')).toEqual([]);
+    // A genuinely standalone occurrence of a group is preserved.
+    expect(extractBodyAlnumCodes('Code: ABCD-EFGH-IJKL and ABCD alone')).toEqual(['ABCD']);
+  });
+
   test('ignores distant forms outside body cue windows', () => {
     expect(extractOtp('Code: K7Q9XZ ' + 'x'.repeat(2000) + ' A1B2C3').codes).toEqual(['K7Q9XZ']);
   });

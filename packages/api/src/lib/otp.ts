@@ -1699,8 +1699,43 @@ export function extractBodyAlnumCodes(...texts: string[]): string[] {
   const codes = new Set<string>();
   for (const text of new Set(texts.filter(Boolean))) {
     for (const window of bodyAlnumCueWindows(text)) {
-      for (const code of extractMetaAlnumCodes(window)) {
-        if (isDisplayableAlnumCode(code)) codes.add(code);
+      if (!hasStrongOtpCue(window)) continue;
+      const hits: Array<{ form: string; start: number; end: number }> = [];
+      const rejectedDelimited: Array<{ start: number; end: number }> = [];
+      const consider = (form: string, start: number, end: number) => {
+        if (!isMetaAlnumOtpForm(form)) return;
+        if (!isDisplayableAlnumCode(form)) {
+          // Rejected delimited whole (ABCD-EFGH-IJKL) suppresses fragments.
+          if (form.split(DELIMITED_PART_SPLIT_RE).filter(Boolean).length >= 2) {
+            rejectedDelimited.push({ start, end });
+          }
+          return;
+        }
+        hits.push({ form, start, end });
+      };
+      collectMetaAlnumForms(window, consider);
+      const { normalized, map } = nfkcWithSourceMap(window);
+      if (normalized !== window) {
+        collectMetaAlnumForms(normalized, (_form, start, end) => {
+          const sourceStart = map[start]!;
+          const sourceEnd = end < normalized.length ? map[end]! : window.length;
+          if (sourceEnd > sourceStart) {
+            consider(window.slice(sourceStart, sourceEnd), sourceStart, sourceEnd);
+          }
+        });
+      }
+      for (const hit of hits) {
+        const isDelimited =
+          hit.form.split(DELIMITED_PART_SPLIT_RE).filter(Boolean).length >= 2;
+        if (
+          !isDelimited &&
+          rejectedDelimited.some(
+            (d) => hit.start >= d.start && hit.end <= d.end && (hit.start > d.start || hit.end < d.end),
+          )
+        ) {
+          continue;
+        }
+        codes.add(hit.form);
       }
     }
   }
@@ -1823,8 +1858,16 @@ function collectBodyAlnumCandidates(texts: string[], numbers: Set<string>): stri
     for (const window of bodyAlnumCueWindows(rawText)) {
       if (!hasStrongOtpCue(window)) continue;
       const rawHits: SpanCandidate[] = [];
+      // Delimited forms rejected as a whole (e.g. ABCD-EFGH-IJKL, core >8)
+      // still suppress their continuous fragments below.
+      const rejectedDelimitedSpans: Array<{ start: number; end: number }> = [];
       const pushHit = (rawForm: string, start: number, end: number) => {
-        if (!isMetaAlnumOtpForm(rawForm) || !isDisplayableAlnumCode(rawForm)) return;
+        if (!isMetaAlnumOtpForm(rawForm) || !isDisplayableAlnumCode(rawForm)) {
+          if (rawForm.split(DELIMITED_PART_SPLIT_RE).filter(Boolean).length >= 2) {
+            rejectedDelimitedSpans.push({ start, end });
+          }
+          return;
+        }
         let form = rawForm;
         let s = start;
         let e = end;
@@ -1864,9 +1907,12 @@ function collectBodyAlnumCandidates(texts: string[], numbers: Set<string>): stri
       }
       // O(N) interval containment: suppress continuous sub-fragments contained
       // inside an accepted delimited candidate in the same window.
-      const delimitedSpans = rawHits.filter(
-        (h) => h.form.split(DELIMITED_PART_SPLIT_RE).filter(Boolean).length >= 2,
-      );
+      const delimitedSpans = [
+        ...rawHits.filter(
+          (h) => h.form.split(DELIMITED_PART_SPLIT_RE).filter(Boolean).length >= 2,
+        ),
+        ...rejectedDelimitedSpans,
+      ];
       for (const hit of rawHits) {
         const isDelimited = hit.form.split(DELIMITED_PART_SPLIT_RE).filter(Boolean).length >= 2;
         if (
