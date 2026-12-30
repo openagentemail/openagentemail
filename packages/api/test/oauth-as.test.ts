@@ -985,3 +985,117 @@ describe('Dashboard 授权管理吊销', () => {
     if (idx !== -1) config.extraDomains.splice(idx, 1);
   });
 });
+
+describe('POST /oauth/revoke browser Origin behind TLS reverse proxy (#32)', () => {
+  test('accepts same-origin https Origin when MCP_PUBLIC_URL is configured and rejects cross-site', async () => {
+    const { config } = await import('../src/lib/config.ts');
+    const origPublicUrl = config.mcpPublicUrl;
+    try {
+      (config as { mcpPublicUrl?: string }).mcpPublicUrl = 'https://mail.example.com';
+      const app = makeApp();
+
+      // Same-origin browser request behind TLS reverse proxy -> 200
+      const okRes = await app.request('http://mail.example.com/oauth/revoke', {
+        method: 'POST',
+        headers: {
+          cookie: 'oae_ui=dummy',
+          'sec-fetch-site': 'same-origin',
+          origin: 'https://mail.example.com',
+          'content-type': 'application/x-www-form-urlencoded',
+        },
+        body: new URLSearchParams({ token: 'unknown-token', client_id: CLIENT_ID }),
+      });
+      expect(okRes.status).toBe(200);
+
+      // Same-origin behind proxy reaching loopback upstream -> 200
+      const loopbackUpstream = await app.request('http://127.0.0.1:3100/oauth/revoke', {
+        method: 'POST',
+        headers: {
+          cookie: 'oae_ui=dummy',
+          'sec-fetch-site': 'same-origin',
+          origin: 'https://mail.example.com',
+          'content-type': 'application/x-www-form-urlencoded',
+        },
+        body: new URLSearchParams({ token: 'unknown-token', client_id: CLIENT_ID }),
+      });
+      expect(loopbackUpstream.status).toBe(200);
+
+      // Cross-site Origin -> 400
+      const crossSite = await app.request('http://mail.example.com/oauth/revoke', {
+        method: 'POST',
+        headers: {
+          cookie: 'oae_ui=dummy',
+          'sec-fetch-site': 'cross-site',
+          origin: 'https://evil.example.com',
+          'content-type': 'application/x-www-form-urlencoded',
+        },
+        body: new URLSearchParams({ token: 'unknown-token', client_id: CLIENT_ID }),
+      });
+      expect(crossSite.status).toBe(400);
+
+      // Cross-site Origin even without Sec-Fetch-Site -> 400
+      const crossOriginCookie = await app.request('http://mail.example.com/oauth/revoke', {
+        method: 'POST',
+        headers: {
+          cookie: 'oae_ui=dummy',
+          origin: 'https://evil.example.com',
+          'content-type': 'application/x-www-form-urlencoded',
+        },
+        body: new URLSearchParams({ token: 'unknown-token', client_id: CLIENT_ID }),
+      });
+      expect(crossOriginCookie.status).toBe(400);
+    } finally {
+      (config as { mcpPublicUrl?: string }).mcpPublicUrl = origPublicUrl;
+    }
+  });
+
+  test('allows https->http same-host with Sec-Fetch-Site: same-origin when MCP_PUBLIC_URL is unset, rejects cross-site', async () => {
+    const { config } = await import('../src/lib/config.ts');
+    const origPublicUrl = config.mcpPublicUrl;
+    try {
+      (config as { mcpPublicUrl?: string }).mcpPublicUrl = undefined;
+      const app = makeApp();
+
+      const okRes = await app.request('http://mail.example.com/oauth/revoke', {
+        method: 'POST',
+        headers: {
+          cookie: 'oae_ui=dummy',
+          'sec-fetch-site': 'same-origin',
+          origin: 'https://mail.example.com',
+          'content-type': 'application/x-www-form-urlencoded',
+        },
+        body: new URLSearchParams({ token: 'unknown-token', client_id: CLIENT_ID }),
+      });
+      expect(okRes.status).toBe(200);
+
+      // Explicitly configured HTTP MCP_PUBLIC_URL must NOT accept https Origin via fallback
+      (config as { mcpPublicUrl?: string }).mcpPublicUrl = 'http://mail.example.com';
+      const explicitHttpMismatch = await app.request('http://mail.example.com/oauth/revoke', {
+        method: 'POST',
+        headers: {
+          cookie: 'oae_ui=dummy',
+          'sec-fetch-site': 'same-origin',
+          origin: 'https://mail.example.com',
+          'content-type': 'application/x-www-form-urlencoded',
+        },
+        body: new URLSearchParams({ token: 'unknown-token', client_id: CLIENT_ID }),
+      });
+      expect(explicitHttpMismatch.status).toBe(400);
+      (config as { mcpPublicUrl?: string }).mcpPublicUrl = undefined;
+
+            const badHost = await app.request('http://mail.example.com/oauth/revoke', {
+        method: 'POST',
+        headers: {
+          cookie: 'oae_ui=dummy',
+          'sec-fetch-site': 'same-origin',
+          origin: 'https://evil.example.com',
+          'content-type': 'application/x-www-form-urlencoded',
+        },
+        body: new URLSearchParams({ token: 'unknown-token', client_id: CLIENT_ID }),
+      });
+      expect(badHost.status).toBe(400);
+    } finally {
+      (config as { mcpPublicUrl?: string }).mcpPublicUrl = origPublicUrl;
+    }
+  });
+});
