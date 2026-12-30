@@ -2059,6 +2059,18 @@ describe('mail-arrival notification watcher', () => {
     expect(body).not.toContain('123456');
   });
 
+  test('oversized HTML masks dot-separated chains and numeric runs whole', () => {
+    const base = { from: 'auth@example.net', codes: [], links: [], preview: '', htmlOversized: true };
+    expect(maskTier2Metadata({ ...base, subject: 'Reference US.UK.CA.WX.12' }).subject)
+      .not.toContain('US.UK');
+    const colon = maskTier2Metadata({ ...base, subject: 'Order 123:456 for US' }).subject;
+    expect(colon).not.toContain('123');
+    expect(colon).not.toContain('456');
+    const dot = maskTier2Metadata({ ...base, subject: 'Reference 123.456 AB' }).subject;
+    expect(dot).not.toContain('123');
+    expect(dot).not.toContain('456');
+  });
+
   test('tier 2 masks alnum OTP in subject with strong cue only (F77/F81)', async () => {
     expect(extractMetaAlnumCodes('Your verification code is A1B2C3')).toContain('A1B2C3');
     expect(extractMetaAlnumCodes('Order ABC12345 shipped')).toEqual([]);

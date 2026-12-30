@@ -883,10 +883,10 @@ function maskOversizedAlnumRuns(metaText: string): string {
   // (5+ groups or 9+ single-char tokens) are scanned whole for qualifying subruns.
   const RUN_MATCHERS = [
     /[A-Za-z0-9\uFF10-\uFF19\uFF21-\uFF3A\uFF41-\uFF5A]+(?:[ \t\u00a0\u2009\u202f\u3000]+[A-Za-z0-9\uFF10-\uFF19\uFF21-\uFF3A\uFF41-\uFF5A]+)+/g,
-    /[A-Za-z0-9\uFF10-\uFF19\uFF21-\uFF3A\uFF41-\uFF5A]+(?:[ \t]*[-–—\u2010-\u2015\u2212\u00b7•/][ \t]*[A-Za-z0-9\uFF10-\uFF19\uFF21-\uFF3A\uFF41-\uFF5A]+)+/g,
+    /[A-Za-z0-9\uFF10-\uFF19\uFF21-\uFF3A\uFF41-\uFF5A]+(?:[ \t]*[-–—\u2010-\u2015\u2212\u00b7•/.][ \t]*[A-Za-z0-9\uFF10-\uFF19\uFF21-\uFF3A\uFF41-\uFF5A]+)+/g,
     /[A-Za-z0-9\uFF10-\uFF19\uFF21-\uFF3A\uFF41-\uFF5A]+(?::+[A-Za-z0-9\uFF10-\uFF19\uFF21-\uFF3A\uFF41-\uFF5A]+)+/g,
     /[A-Za-z0-9\uFF10-\uFF19\uFF21-\uFF3A\uFF41-\uFF5A]+(?:_+[A-Za-z0-9\uFF10-\uFF19\uFF21-\uFF3A\uFF41-\uFF5A]+)+/g,
-    /[A-Za-z0-9\uFF10-\uFF19\uFF21-\uFF3A\uFF41-\uFF5A]+(?:[ \t\u00a0\u2009\u202f\u3000]*[-–—\u2010-\u2015\u2212\u00b7•/][ \t\u00a0\u2009\u202f\u3000]*|[ \t\u00a0\u2009\u202f\u3000]+)[A-Za-z0-9\uFF10-\uFF19\uFF21-\uFF3A\uFF41-\uFF5A]+(?:(?:[ \t\u00a0\u2009\u202f\u3000]*[-–—\u2010-\u2015\u2212\u00b7•/][ \t\u00a0\u2009\u202f\u3000]*|[ \t\u00a0\u2009\u202f\u3000]+)[A-Za-z0-9\uFF10-\uFF19\uFF21-\uFF3A\uFF41-\uFF5A]+)*/g,
+    /[A-Za-z0-9\uFF10-\uFF19\uFF21-\uFF3A\uFF41-\uFF5A]+(?:[ \t\u00a0\u2009\u202f\u3000]*[-–—\u2010-\u2015\u2212\u00b7•/.][ \t\u00a0\u2009\u202f\u3000]*|[ \t\u00a0\u2009\u202f\u3000]+)[A-Za-z0-9\uFF10-\uFF19\uFF21-\uFF3A\uFF41-\uFF5A]+(?:(?:[ \t\u00a0\u2009\u202f\u3000]*[-–—\u2010-\u2015\u2212\u00b7•/.][ \t\u00a0\u2009\u202f\u3000]*|[ \t\u00a0\u2009\u202f\u3000]+)[A-Za-z0-9\uFF10-\uFF19\uFF21-\uFF3A\uFF41-\uFF5A]+)*/g,
   ];
   const scanText = (
     text: string,
@@ -931,6 +931,12 @@ function maskOversizedAlnumRuns(metaText: string): string {
       }
     }
   };
+  // Numeric code runs join the same span set before merging, so an alnum
+  // span cannot consume the tail of `123:456` and leave `123` visible.
+  for (const m of metaText.matchAll(otpCodeRunRe())) {
+    const start = m.index ?? 0;
+    addSpan(start, start + m[0].length);
+  }
   scanText(metaText);
   const { normalized, map } = nfkcWithSourceMap(metaText);
   if (normalized !== metaText) {
