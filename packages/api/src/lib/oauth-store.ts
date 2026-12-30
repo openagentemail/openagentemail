@@ -54,11 +54,24 @@ export type OAuthRefresh = {
   expiresAt: number;
 };
 
+export type OAuthUsedRefresh = {
+  grantId: string;
+  address: string;
+  aud: string;
+  expiresAt: number;
+};
+
+// 只设 per-grant 上限、不设全局上限：全局拒绝会让无关 grant 的墓碑
+// 耗尽某个 grant 的轮换能力（503）。总量由 grant 数 × per-grant 上限
+// 界定，grant 创建本身需用户批准。
+export const USED_REFRESH_PER_GRANT_CAP = 1_000;
+
 type OAuthStoreFile = {
   grants: Record<string, OAuthGrant>;
   codes: Record<string, OAuthCode>;
   access: Record<string, OAuthAccess>;
   refresh: Record<string, OAuthRefresh>;
+  usedRefresh?: Record<string, OAuthUsedRefresh>;
 };
 
 type StoreFileVersion = {
@@ -136,7 +149,7 @@ function storePath(): string {
 }
 
 function emptyStore(): OAuthStoreFile {
-  return { grants: {}, codes: {}, access: {}, refresh: {} };
+  return { grants: {}, codes: {}, access: {}, refresh: {}, usedRefresh: {} };
 }
 
 export function invalidateStoreCache(): void {
@@ -212,6 +225,17 @@ function isRefresh(v: unknown): v is OAuthRefresh {
   return isAccess(v);
 }
 
+function isUsedRefresh(v: unknown): v is OAuthUsedRefresh {
+  if (!v || typeof v !== 'object') return false;
+  const u = v as Record<string, unknown>;
+  return (
+    typeof u.grantId === 'string' &&
+    typeof u.address === 'string' &&
+    typeof u.aud === 'string' &&
+    typeof u.expiresAt === 'number'
+  );
+}
+
 function isStoreShape(value: unknown): value is OAuthStoreFile {
   if (!value || typeof value !== 'object') return false;
   const s = value as Record<string, unknown>;
@@ -219,11 +243,15 @@ function isStoreShape(value: unknown): value is OAuthStoreFile {
   if (!s.codes || typeof s.codes !== 'object') return false;
   if (!s.access || typeof s.access !== 'object') return false;
   if (!s.refresh || typeof s.refresh !== 'object') return false;
+  if (s.usedRefresh !== undefined && (!s.usedRefresh || typeof s.usedRefresh !== 'object' || Array.isArray(s.usedRefresh))) {
+    return false;
+  }
   return (
     Object.values(s.grants as object).every(isGrant) &&
     Object.values(s.codes as object).every(isCode) &&
     Object.values(s.access as object).every(isAccess) &&
-    Object.values(s.refresh as object).every(isRefresh)
+    Object.values(s.refresh as object).every(isRefresh) &&
+    (s.usedRefresh === undefined || Object.values(s.usedRefresh as object).every(isUsedRefresh))
   );
 }
 
@@ -247,6 +275,14 @@ function pruneExpired(data: OAuthStoreFile, now = Date.now()): boolean {
     if (row.expiresAt <= now) {
       delete data.refresh[hash];
       changed = true;
+    }
+  }
+  if (data.usedRefresh) {
+    for (const [hash, row] of Object.entries(data.usedRefresh)) {
+      if (row.expiresAt <= now) {
+        delete data.usedRefresh[hash];
+        changed = true;
+      }
     }
   }
   return changed;
@@ -448,6 +484,11 @@ export function revokeGrantsForAddress(address: string): number {
     for (const [hash, row] of Object.entries(data.refresh)) {
       if (row.grantId === grantId) delete data.refresh[hash];
     }
+    if (data.usedRefresh) {
+      for (const [hash, row] of Object.entries(data.usedRefresh)) {
+        if (row.grantId === grantId) delete data.usedRefresh[hash];
+      }
+    }
   }
   save(data);
   return grantIds.length;
@@ -476,6 +517,11 @@ export function revokeGrant(grantId: string): boolean {
   }
   for (const [hash, row] of Object.entries(data.refresh)) {
     if (row.grantId === grantId) delete data.refresh[hash];
+  }
+  if (data.usedRefresh) {
+    for (const [hash, row] of Object.entries(data.usedRefresh)) {
+      if (row.grantId === grantId) delete data.usedRefresh[hash];
+    }
   }
   save(data);
   return true;
@@ -642,6 +688,12 @@ export type RotateRefreshResult =
         | 'grant_missing'
         | 'aud_mismatch'
         | 'client_mismatch';
+    }
+  | {
+      ok: false;
+      reason: 'reused';
+      grantId: string;
+      address: string;
     };
 
 export type RotateRefreshOptions = {
@@ -665,7 +717,51 @@ export function rotateRefreshToken(
   const data = load();
   const hash = hashSecret(refreshToken);
   const row = data.refresh[hash];
-  if (!row) return { ok: false, reason: 'not_found' };
+  if (!row) {
+    const used = data.usedRefresh?.[hash];
+    if (used) {
+      if (used.expiresAt <= now) {
+        // 过期墓碑由 pruneExpired 在 load/save 时批量清理；此处只删
+        // 内存行、不单独 save，避免逐个 lookup 重写整个 store。
+        delete data.usedRefresh![hash];
+        return { ok: false, reason: 'not_found' };
+      }
+      const grant = data.grants[used.grantId];
+      if (!grant) {
+        return { ok: false, reason: 'grant_missing' };
+      }
+      if (opts.expectedAud !== undefined && used.aud !== opts.expectedAud) {
+        return { ok: false, reason: 'aud_mismatch' };
+      }
+      if (opts.clientId !== undefined && grant.clientId !== opts.clientId) {
+        // Unrelated client_id must not revoke another client's grant.
+        return { ok: false, reason: 'client_mismatch' };
+      }
+      // OAuth 2.1 §4.3.1 reuse detection: revoke the entire grant and all its tokens.
+      const { grantId, address } = used;
+      delete data.grants[grantId];
+      for (const [h, r] of Object.entries(data.codes)) {
+        if (r.grantId === grantId) delete data.codes[h];
+      }
+      for (const [h, r] of Object.entries(data.access)) {
+        if (r.grantId === grantId) {
+          delete data.access[h];
+          recordPrunedAccessHash(h);
+        }
+      }
+      for (const [h, r] of Object.entries(data.refresh)) {
+        if (r.grantId === grantId) delete data.refresh[h];
+      }
+      if (data.usedRefresh) {
+        for (const [h, r] of Object.entries(data.usedRefresh)) {
+          if (r.grantId === grantId) delete data.usedRefresh[h];
+        }
+      }
+      save(data);
+      return { ok: false, reason: 'reused', grantId, address };
+    }
+    return { ok: false, reason: 'not_found' };
+  }
   if (row.expiresAt <= now) {
     // 过期行可清掉；不算「轮换成功」
     delete data.refresh[hash];
@@ -686,8 +782,31 @@ export function rotateRefreshToken(
     }
   }
 
-  // 校验全过：原子删除旧 refresh 并签发
+  // 校验全过：先清理过期/孤儿墓碑。per-grant 上限只界定重放历史
+  // 窗口、不拒绝轮换：达上限时淘汰本 grant 最旧的墓碑（FIFO），
+  // 合法轮换永远成功，无关 grant 的墓碑也不受影响。
+  if (!data.usedRefresh) data.usedRefresh = {};
+  for (const [h, u] of Object.entries(data.usedRefresh)) {
+    if (u.expiresAt <= now || !data.grants[u.grantId]) {
+      delete data.usedRefresh[h];
+    }
+  }
+  if (!(hash in data.usedRefresh)) {
+    const own = Object.entries(data.usedRefresh)
+      .filter(([, u]) => u.grantId === row.grantId)
+      .sort((a, b) => a[1].expiresAt - b[1].expiresAt);
+    for (let i = 0; i <= own.length - USED_REFRESH_PER_GRANT_CAP; i++) {
+      delete data.usedRefresh[own[i][0]];
+    }
+  }
+  // 原子删除旧 refresh、记入有界 usedRefresh 墓碑表并签发
   delete data.refresh[hash];
+  data.usedRefresh[hash] = {
+    grantId: row.grantId,
+    address: row.address,
+    aud: row.aud,
+    expiresAt: row.expiresAt,
+  };
   data.grants[row.grantId].lastUsedAt = new Date(now).toISOString();
   const access = generateOpaqueToken();
   const refresh = generateOpaqueToken();

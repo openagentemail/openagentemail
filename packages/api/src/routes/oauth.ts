@@ -79,10 +79,10 @@ export function buildAuthorizeRedirect(
 }
 
 function oauthErrorJson(
-  c: { json: (body: unknown, status: 400 | 401) => Response },
+  c: { json: (body: unknown, status: 400 | 401 | 503) => Response },
   error: string,
   description?: string,
-  status: 400 | 401 = 400,
+  status: 400 | 401 | 503 = 400,
 ) {
   return c.json(
     {
@@ -397,11 +397,14 @@ function handleRefresh(
     clientId,
   });
   if (!rotated.ok) {
-    // 取舍①：not_found 不落盘；expired / grant_missing / aud|client_mismatch 可归因仍记
+    // 取舍①：not_found 不落盘；reused / expired / grant_missing / aud|client_mismatch 可归因仍记
     if (rotated.reason !== 'not_found') {
       oauthAudit(c, {
         event: 'oauth.token.refresh',
         clientId,
+        ...(rotated.reason === 'reused'
+          ? { grantId: rotated.grantId, address: rotated.address }
+          : {}),
         outcome: 'denied',
       });
     }
