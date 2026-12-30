@@ -24,6 +24,7 @@ import {
 import {
   buildAuthorizationServerMetadata,
   resolveIssuer,
+  resolvePublicBase,
   resolveResourceUri,
 } from '../lib/oauth-url.ts';
 import { checkOauthIpRateLimit } from '../lib/ratelimit.ts';
@@ -78,10 +79,10 @@ export function buildAuthorizeRedirect(
 }
 
 function oauthErrorJson(
-  c: { json: (body: unknown, status: 400 | 401) => Response },
+  c: { json: (body: unknown, status: 400 | 401 | 503) => Response },
   error: string,
   description?: string,
-  status: 400 | 401 = 400,
+  status: 400 | 401 | 503 = 400,
 ) {
   return c.json(
     {
@@ -140,12 +141,26 @@ function browserRevokeOriginOk(c: {
     (secFetchSite !== undefined && secFetchSite.length > 0);
   if (!hasBrowserSignal) return true;
 
-  if (secFetchSite?.toLowerCase() === 'none') return true;
+  const site = secFetchSite?.toLowerCase();
+  if (site === 'none') return true;
+  if (site === 'cross-site' || site === 'same-site') return false;
 
   const origin = c.req.header('origin');
   if (!origin) return false;
   try {
-    return new URL(origin).origin === new URL(c.req.url).origin;
+    const reqUrl = new URL(c.req.url);
+    const originUrl = new URL(origin);
+    const expectedUrl = new URL(resolvePublicBase(reqUrl.origin));
+    if (originUrl.origin === expectedUrl.origin) return true;
+    // Align with ui-session.ts tlsProxyOk: behind a TLS-terminating reverse proxy
+    // when MCP_PUBLIC_URL is unset, allow https Origin -> http expected origin on same host.
+    return (
+      !config.mcpPublicUrl &&
+      site === 'same-origin' &&
+      originUrl.protocol === 'https:' &&
+      expectedUrl.protocol === 'http:' &&
+      originUrl.host === expectedUrl.host
+    );
   } catch {
     return false;
   }
@@ -382,11 +397,14 @@ function handleRefresh(
     clientId,
   });
   if (!rotated.ok) {
-    // 取舍①：not_found 不落盘；expired / grant_missing / aud|client_mismatch 可归因仍记
+    // 取舍①：not_found 不落盘；reused / expired / grant_missing / aud|client_mismatch 可归因仍记
     if (rotated.reason !== 'not_found') {
       oauthAudit(c, {
         event: 'oauth.token.refresh',
         clientId,
+        ...(rotated.reason === 'reused'
+          ? { grantId: rotated.grantId, address: rotated.address }
+          : {}),
         outcome: 'denied',
       });
     }

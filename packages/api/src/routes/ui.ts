@@ -729,6 +729,9 @@ export function createUiApiRoutes(
     const rotated = rotateIdentityTokenDetailed(address);
     if (!rotated.ok) {
       if (rotated.error === 'not_found') return c.json({ error: 'not_found' }, 404);
+      if (rotated.error === 'children_exceed_new_scopes') {
+        return c.json({ error: rotated.error, children: rotated.children }, rotated.status);
+      }
       if (rotated.error === 'child_parent_missing') {
         return c.json(
           { error: 'invalid_request', details: rotated.details },

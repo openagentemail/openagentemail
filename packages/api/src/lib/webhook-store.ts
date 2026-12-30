@@ -225,6 +225,54 @@ function parseFile(content: string): WebhooksFile {
   return root as WebhooksFile;
 }
 
+/**
+ * Side-effect-free read-only inspection of webhooks.json for health/security checks.
+ * Never creates directories, never chmods, never writes .failclosed, never mutates memory.
+ */
+export function inspectWebhooksReadOnly(): WebhookRecord[] {
+  if (failClosed || existsSync(failClosedPath())) {
+    throw new WebhookStoreCorruptError('webhooks store is in fail-closed state');
+  }
+  const file = storePath();
+  if (!existsSync(file)) return [];
+  const text = readFileSync(file, 'utf8');
+  if (!text.trim()) {
+    throw new WebhookStoreCorruptError('webhooks.json exists but is empty');
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    throw new WebhookStoreCorruptError('webhooks.json is not valid JSON');
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new WebhookStoreCorruptError('webhooks.json root must be an object');
+  }
+  const root = parsed as Record<string, unknown>;
+  if (root.schemaVersion !== WEBHOOK_STORE_SCHEMA_VERSION || !Array.isArray(root.webhooks)) {
+    throw new WebhookStoreCorruptError('webhooks.json invalid schema');
+  }
+  for (const item of root.webhooks) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) {
+      throw new WebhookStoreCorruptError('webhooks.json item is not an object');
+    }
+    const r = item as Record<string, unknown>;
+    if (
+      typeof r.id !== 'string' ||
+      !r.id.startsWith('whk_') ||
+      typeof r.url !== 'string' ||
+      typeof r.address !== 'string' ||
+      !Array.isArray(r.events) ||
+      typeof r.contentScope !== 'string' ||
+      typeof r.state !== 'string' ||
+      typeof r.epoch !== 'number'
+    ) {
+      throw new WebhookStoreCorruptError('webhooks.json invalid record fields');
+    }
+  }
+  return root.webhooks as WebhookRecord[];
+}
+
 export function readStore(): WebhooksFile {
   checkFailClosed();
   ensureDataDir();
@@ -397,8 +445,7 @@ export function createWebhookSubscription(params: {
   return record;
 }
 
-export function cascadeDeleteWebhooksForAddress(address: string): WebhookRecord[] {
-  const needle = address.toLowerCase();
+export function cascadeDeleteWebhooksForAddress(address: string): WebhookRecord[] {  const needle = address.toLowerCase();
   const file = readStore();
   const removed: WebhookRecord[] = [];
   const kept: WebhookRecord[] = [];

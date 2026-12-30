@@ -1,5 +1,5 @@
 /**
- * 25 个 MCP 工具的注册逻辑（stdio 与 HTTP /mcp 共用唯一实现）。
+ * 26 个 MCP 工具的注册逻辑（stdio 与 HTTP /mcp 共用唯一实现）。
  * 每个工具在注册处声明 WriteGuard tier（见 lib/tool-tiers.ts）；
  * 未声明 → HTTP default deny；注册与规格表不一致 → throw。
  * stdio 不执行 tier 策略（operator 本地；REST ACL 兜底）。
@@ -171,6 +171,29 @@ export function registerOpenAgentEmailTools(
 
   const identityListOutputSchema = {
     identities: z.array(z.object(identitySchema)),
+  };
+
+  const securityFindingSchema = z.object({
+    check: z.string(),
+    severity: z.enum(["high", "medium", "low"]),
+    subject: z.string().optional(),
+    message: z.string(),
+    remediation: z.string(),
+  });
+  const securityChecksOutputSchema = {
+    checkedAt: z.string(),
+    score: z.number(),
+    grade: z.enum(["A", "B", "C", "D", "F"]),
+    summary: z.object({ high: z.number(), medium: z.number(), low: z.number() }),
+    checks: z.array(
+      z.object({
+        id: z.string(),
+        title: z.string(),
+        status: z.enum(["pass", "warn", "skipped"]),
+        findings: z.array(securityFindingSchema),
+        reason: z.string().optional(),
+      }),
+    ),
   };
 
   const messageListOutputSchema = {
@@ -467,6 +490,20 @@ export function registerOpenAgentEmailTools(
       annotations: readOnlyAnnotations,
     },
     () => callApi(async () => ({ identities: await client.listIdentities() })),
+  );
+
+  tier("security_checks", "read");
+  server.registerTool(
+    "security_checks",
+    {
+      title: "Run Instance Security Checks",
+      description:
+        "Admin only. Read-only security self-check of this openagent.email instance: unscoped identity tokens, admin key count and strength, signing secrets, remote MCP transport, and failing webhooks. Returns a 0-100 score, severity counts, and redacted findings with remediation hints. Does not change any configuration.",
+      inputSchema: asStrictInput({}),
+      outputSchema: securityChecksOutputSchema,
+      annotations: readOnlyAnnotations,
+    },
+    () => callApi(() => client.securityChecks()),
   );
 
   tier("mail_list_messages", "read");

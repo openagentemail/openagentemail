@@ -60,6 +60,7 @@ test("#56/#58 tools registry/schema metadata", () => {
   const expected = [
     "mail_new_identity",
     "mail_list_identities",
+    "security_checks",
     "mail_list_messages",
     "mail_read_message",
     "mail_mark_seen",

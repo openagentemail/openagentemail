@@ -31,6 +31,7 @@ export const TOOL_TIER_SPEC = {
   mail_read_message: 'read',
   mail_wait_for: 'read',
   mail_list_identities: 'read',
+  security_checks: 'read',
   mail_webhook_list: 'read',
   notify_check: 'read',
   task_list: 'read',

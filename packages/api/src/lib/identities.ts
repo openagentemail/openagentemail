@@ -150,6 +150,8 @@ export interface Identity {
   address: string;
   name?: string;
   createdAt: string;
+  /** Unique opaque ID for this incarnation of the address (survives token rotation). */
+  incarnationId?: string;
   /** Explicit root-level permission to notify the human-alert topics. */
   canNotifyUser?: boolean;
   /**
@@ -205,6 +207,7 @@ function isIdentityShape(value: unknown): value is Record<string, unknown> {
   return (
     typeof identity.address === 'string' &&
     typeof identity.createdAt === 'string' &&
+    (identity.incarnationId === undefined || typeof identity.incarnationId === 'string') &&
     (identity.name === undefined || typeof identity.name === 'string') &&
     (identity.canNotifyUser === undefined || typeof identity.canNotifyUser === 'boolean') &&
     (identity.tokenHash === undefined || typeof identity.tokenHash === 'string') &&
@@ -407,6 +410,11 @@ export function listIdentities(): Identity[] {
   return load().map(({ tokenHash: _tokenHash, ...rest }) => rest);
 }
 
+/** Addresses of identities that actually hold an API token (never returns hashes). */
+export function listIdentityAddressesWithToken(): Set<string> {
+  return new Set(load().filter((i) => typeof i.tokenHash === 'string' && i.tokenHash).map((i) => i.address));
+}
+
 export function findIdentity(address: string): Identity | undefined {
   load();
   return storeCache?.byAddress.get(address.toLowerCase());
@@ -514,6 +522,7 @@ export function createIdentity(input: {
     ...(input.name ? { name: input.name } : {}),
     ...(input.canNotifyUser ? { canNotifyUser: true } : {}),
     createdAt: new Date().toISOString(),
+    incarnationId: randomBytes(16).toString('hex'),
     ...(tokenHash ? { tokenHash } : {}),
     ...(input.scopes !== undefined ? { scopes: [...input.scopes] } : {}),
     ...(parent ? { parentIdentity: parent } : {}),
@@ -556,7 +565,9 @@ export type RotateIdentityTokenResult =
       prevScopes?: string[];
       scopes?: string[];
       identity: Identity;
+      narrowedChildren?: { address: string; prevScopes?: string[]; scopes: string[] }[];
     }
+  | { ok: false; error: 'children_exceed_new_scopes'; status: 409; children: string[] }
   | { ok: false; error: 'not_found'; status: 404 }
   | {
       ok: false;
@@ -662,6 +673,7 @@ function enforceChildRotateConstraints(
 export function rotateIdentityTokenDetailed(
   address: string,
   scopes?: string[] | null,
+  options?: { cascadeChildren?: boolean },
 ): RotateIdentityTokenResult {
   const identities = load();
   const needle = address.toLowerCase();
@@ -672,6 +684,39 @@ export function rotateIdentityTokenDetailed(
   const childDenied = enforceChildRotateConstraints(identity, identities, scopes);
   if (childDenied) return childDenied;
 
+  // Check preserved scopes too, since older stores may already contain broader grants.
+  const effective = scopes === undefined ? identity.scopes : scopes;
+  const parentScoped = Array.isArray(effective);
+  const cascade = !identity.parentIdentity && options?.cascadeChildren === true;
+  // A parent whose stored scopes contain an unsupported (e.g. newer-version) scope is
+  // denied every operation by the scope middleware, so it effectively grants nothing:
+  // any child that can still do something exceeds it.
+  const grantable: readonly string[] =
+    parentScoped && effective.every((scope) => isSupportedScope(scope))
+      ? effective
+      : [];
+  const hasUnsupported = (list: string[]) => list.some((scope) => !isSupportedScope(scope));
+  const affected = !identity.parentIdentity
+    ? identities.filter((child) => {
+        if (child.parentIdentity !== needle) return false;
+        if (child.scopes === undefined) return parentScoped;
+        if (hasUnsupported(child.scopes)) return true;
+        return child.scopes.some(
+          (scope) =>
+            !CHILD_GRANTABLE_SCOPES_SET.has(scope) ||
+            (parentScoped && !grantable.includes(scope)),
+        );
+      })
+    : [];
+  if (affected.length && !cascade) {
+    return {
+      ok: false,
+      error: 'children_exceed_new_scopes',
+      status: 409,
+      children: affected.map((child) => child.address).sort(),
+    };
+  }
+
   revokeDelegationsOnGranteeTokenRotate(needle);
   const prevScopes = identity.scopes !== undefined ? [...identity.scopes] : undefined;
   const { token, tokenHash } = generateToken();
@@ -680,10 +725,33 @@ export function rotateIdentityTokenDetailed(
     if (scopes === null) delete identity.scopes;
     else identity.scopes = [...scopes];
   }
+  const narrowedChildren = [];
+  if (cascade) {
+    for (const child of affected) {
+      const previous = child.scopes;
+      child.scopes = previous === undefined
+        ? grantable.filter((scope) => CHILD_GRANTABLE_SCOPES_SET.has(scope))
+        : hasUnsupported(previous)
+          // Dropping the unknown scope would lift the middleware's fail-closed deny and
+          // could re-enable the child; clearing keeps it denied.
+          ? []
+          : previous.filter(
+              (scope) =>
+                CHILD_GRANTABLE_SCOPES_SET.has(scope) &&
+                (!parentScoped || grantable.includes(scope)),
+            );
+      narrowedChildren.push({
+        address: child.address,
+        ...(previous !== undefined ? { prevScopes: previous } : {}),
+        scopes: [...child.scopes],
+      });
+    }
+  }
   save(identities);
   return {
     ok: true,
     token,
+    ...(cascade ? { narrowedChildren } : {}),
     prevScopes,
     scopes: identity.scopes !== undefined ? [...identity.scopes] : undefined,
     identity: { ...identity },

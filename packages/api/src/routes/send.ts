@@ -122,6 +122,9 @@ async function recordSend(input: {
   requestHash?: string;
   /** 与 sentAt 同一刻再确认身份。返回 false 则不写两个哈希。 */
   keepIdempotencyHashes?: () => boolean;
+  /** Sender identity createdAt captured when the send was authorized. */
+  senderCreatedAt?: string;
+  senderIncarnationId?: string;
 }): Promise<SendLogRecord | null> {
   try {
     return await appendSendLog(input);
@@ -158,6 +161,47 @@ function resolveHistoryAddress(c: Context, requested?: string): string | { error
 
 export const sendRoute = new Hono();
 
+/**
+ * Identity tokens only see send history written by the current incarnation of
+ * their address: rows older than the identity's createdAt belong to a previous
+ * identity that held the same address (deleted, then recreated).
+ */
+function identityHistoryScope(
+  c: Context,
+): { notBeforeMs: number; incarnation?: string; incarnationId?: string } | undefined {
+  const auth = getAuth(c);
+  if (auth.kind !== 'identity') return undefined;
+  const identity = findIdentity(auth.address.toLowerCase());
+  const created = identity ? Date.parse(identity.createdAt) : Number.NaN;
+  // Unknown identity or unparsable createdAt: fail closed (show nothing).
+  if (!identity || !Number.isFinite(created)) return { notBeforeMs: Number.POSITIVE_INFINITY };
+  return {
+    notBeforeMs: created,
+    incarnation: identity.createdAt,
+    ...(identity.incarnationId ? { incarnationId: identity.incarnationId } : {}),
+  };
+}
+
+/** True when the row belongs to an earlier incarnation of the caller's address. */
+function rowPredatesIncarnation(
+  row: SendLogRecord,
+  scope: { notBeforeMs: number; incarnation?: string; incarnationId?: string },
+): boolean {
+  if (scope.incarnationId !== undefined) {
+    return row.senderIncarnationId !== scope.incarnationId;
+  }
+  if (scope.incarnation !== undefined && row.senderCreatedAt !== undefined) {
+    return row.senderCreatedAt !== scope.incarnation;
+  }
+  // Legacy row without senderCreatedAt: require a valid admission timestamp
+  // (rateLimitAt) at or after the current identity's createdAt; fail closed
+  // for ambiguous legacy rows that have neither field.
+  const t = Date.parse(row.sentAt);
+  const admitted = row.rateLimitAt ? Date.parse(row.rateLimitAt) : Number.NaN;
+  if (!Number.isFinite(admitted) || !Number.isFinite(t)) return true;
+  return Math.min(admitted, t) < scope.notBeforeMs;
+}
+
 sendRoute.get('/history', async (c) => {
   const parsed = historyQuerySchema.safeParse(c.req.query());
   if (!parsed.success) return c.json({ error: 'invalid_request', details: parsed.error.issues }, 400);
@@ -169,6 +213,7 @@ sendRoute.get('/history', async (c) => {
       address: scoped || undefined,
       limit: parsed.data.limit,
       cursor: parsed.data.cursor,
+      ...(identityHistoryScope(c) ?? {}),
     });
     return c.json(page);
   } catch (err) {
@@ -182,8 +227,20 @@ sendRoute.get('/history/:id', async (c) => {
   try {
     const row = await getSendLogRecord(id);
     if (!row) return c.json({ error: 'not_found' }, 404);
+    // Ownership first, so another address's record keeps its documented 403.
     const denied = forbidUnlessAddress(c, row.from);
     if (denied) return denied;
+    const auth = getAuth(c);
+    if (
+      auth.kind === 'identity' &&
+      auth.address.trim().length > SEND_LOG_EMAIL_MAX_LEN
+    ) {
+      return c.json({ error: 'not_found' }, 404);
+    }
+    const scope = identityHistoryScope(c);
+    if (scope && rowPredatesIncarnation(row, scope)) {
+      return c.json({ error: 'not_found' }, 404);
+    }
     return c.json(row);
   } catch (err) {
     return historyError(c, err);
@@ -331,6 +388,8 @@ sendRoute.post('/', async (c) => {
             result: 'failed',
             error: 'rate_limited',
             source,
+            senderCreatedAt: sender.createdAt,
+        senderIncarnationId: sender.incarnationId,
             autoReply,
           })
         : null;
@@ -378,6 +437,8 @@ sendRoute.post('/', async (c) => {
         messageId,
         result: 'queued',
         source,
+        senderCreatedAt: sender.createdAt,
+        senderIncarnationId: sender.incarnationId,
         autoReply,
         rateLimitAt,
         ...idemLog(),
@@ -416,6 +477,8 @@ sendRoute.post('/', async (c) => {
         error: 'smtp_error',
         failureKind: localFailure ? 'local' : 'smtp_response',
         source,
+        senderCreatedAt: sender.createdAt,
+        senderIncarnationId: sender.incarnationId,
         autoReply,
         // 连接类失败（含 DATA 阶段不确定失败）已经退还额度，不留准入时刻。
         // 对端应答过的失败仍占着那一枚。
