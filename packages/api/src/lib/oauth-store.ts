@@ -687,8 +687,7 @@ export type RotateRefreshResult =
         | 'expired'
         | 'grant_missing'
         | 'aud_mismatch'
-        | 'client_mismatch'
-        | 'used_refresh_cap';
+        | 'client_mismatch';
     }
   | {
       ok: false;
@@ -783,8 +782,9 @@ export function rotateRefreshToken(
     }
   }
 
-  // 校验全过：先清理过期/孤儿墓碑；只按 per-grant 上限拒绝轮换，
-  // 无关 grant 的墓碑不影响本 grant（不误删他客授权，也不丢弃未过期重放保护）
+  // 校验全过：先清理过期/孤儿墓碑。per-grant 上限只界定重放历史
+  // 窗口、不拒绝轮换：达上限时淘汰本 grant 最旧的墓碑（FIFO），
+  // 合法轮换永远成功，无关 grant 的墓碑也不受影响。
   if (!data.usedRefresh) data.usedRefresh = {};
   for (const [h, u] of Object.entries(data.usedRefresh)) {
     if (u.expiresAt <= now || !data.grants[u.grantId]) {
@@ -792,13 +792,11 @@ export function rotateRefreshToken(
     }
   }
   if (!(hash in data.usedRefresh)) {
-    const entries = Object.values(data.usedRefresh);
-    let grantUsedCount = 0;
-    for (const entry of entries) {
-      if (entry.grantId === row.grantId) grantUsedCount++;
-    }
-    if (grantUsedCount >= USED_REFRESH_PER_GRANT_CAP) {
-      return { ok: false, reason: 'used_refresh_cap' };
+    const own = Object.entries(data.usedRefresh)
+      .filter(([, u]) => u.grantId === row.grantId)
+      .sort((a, b) => a[1].expiresAt - b[1].expiresAt);
+    for (let i = 0; i <= own.length - USED_REFRESH_PER_GRANT_CAP; i++) {
+      delete data.usedRefresh[own[i][0]];
     }
   }
   // 原子删除旧 refresh、记入有界 usedRefresh 墓碑表并签发
