@@ -71,6 +71,7 @@ Task REST creation accepts optional `parentTaskId` for ordinary and approval roo
       - REST: `GET /v1/messages`, `GET /v1/messages/:id`, `POST /v1/messages/wait` (long-poll read).
       - MCP: `mail_list_messages`, `mail_read_message`, `mail_wait_for`.
       - Denied: All mutations (`POST /v1/send`, `POST /v1/messages/:id/seen`, tasks, identities, notifications) and unrelated reads (`GET /v1/identities`, `GET /v1/send/history`, etc.) return 403 `forbidden: insufficient_scope`.
+    - `messages:send`: Grants `POST /v1/send` plus `GET /v1/send/history` and `GET /v1/send/history/:id`. History is limited to the token's own sender address. Requests for another address's history return 403.
     - `[]` (empty scopes): No `/v1` operation permissions; MCP protocol discovery may authenticate, but every MCP tool execution fails at its `/v1` operation.
   - Scoped identity tokens are rejected from UI session creation and cannot access the web dashboard.
   - Per-mailbox cross-identity delegation is not included in this batch and is tracked by #125.

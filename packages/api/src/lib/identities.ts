@@ -150,6 +150,8 @@ export interface Identity {
   address: string;
   name?: string;
   createdAt: string;
+  /** Unique opaque ID for this incarnation of the address (survives token rotation). */
+  incarnationId?: string;
   /** Explicit root-level permission to notify the human-alert topics. */
   canNotifyUser?: boolean;
   /**
@@ -205,6 +207,7 @@ function isIdentityShape(value: unknown): value is Record<string, unknown> {
   return (
     typeof identity.address === 'string' &&
     typeof identity.createdAt === 'string' &&
+    (identity.incarnationId === undefined || typeof identity.incarnationId === 'string') &&
     (identity.name === undefined || typeof identity.name === 'string') &&
     (identity.canNotifyUser === undefined || typeof identity.canNotifyUser === 'boolean') &&
     (identity.tokenHash === undefined || typeof identity.tokenHash === 'string') &&
@@ -514,6 +517,7 @@ export function createIdentity(input: {
     ...(input.name ? { name: input.name } : {}),
     ...(input.canNotifyUser ? { canNotifyUser: true } : {}),
     createdAt: new Date().toISOString(),
+    incarnationId: randomBytes(16).toString('hex'),
     ...(tokenHash ? { tokenHash } : {}),
     ...(input.scopes !== undefined ? { scopes: [...input.scopes] } : {}),
     ...(parent ? { parentIdentity: parent } : {}),

@@ -37,6 +37,8 @@ function seed(partial: {
   error?: string;
   source?: 'api' | 'mcp';
   messageId?: string | null;
+  senderCreatedAt?: string;
+  rateLimitAt?: string;
 } = {}) {
   return appendSendLog({
     from: partial.from ?? 'fox@test.example',
@@ -46,6 +48,8 @@ function seed(partial: {
     error: partial.error,
     source: partial.source ?? 'api',
     messageId: partial.messageId === undefined ? '<m@test.example>' : partial.messageId,
+    senderCreatedAt: partial.senderCreatedAt,
+    rateLimitAt: partial.rateLimitAt,
   });
 }
 
@@ -810,5 +814,90 @@ describe('send-log store', () => {
     const page = await querySendLog({ limit: 20 });
     expect(page.items[0]?.subject).toBe('keep-me');
     expect(readFileSync(dest, 'utf8')).toContain('keep-me');
+  });
+});
+
+describe('querySendLog address and incarnation filters', () => {
+  test('an over-long address does not match a different sender via clipping', async () => {
+    const stored = 'a'.repeat(63) + '@' + 'x'.repeat(182) + '.example';
+    expect(stored.length).toBeLessThanOrEqual(SEND_LOG_EMAIL_MAX_LEN);
+    await seed({ from: stored });
+    const exact = await querySendLog({ address: stored, limit: 20 });
+    expect(exact.items).toHaveLength(1);
+    const overLong = stored + 'x'.repeat(SEND_LOG_EMAIL_MAX_LEN);
+    expect(overLong.length).toBeGreaterThan(SEND_LOG_EMAIL_MAX_LEN);
+    expect(overLong.slice(0, SEND_LOG_EMAIL_MAX_LEN)).toBe(stored);
+    const clipped = await querySendLog({ address: overLong, limit: 20 });
+    expect(clipped.items).toEqual([]);
+  });
+
+  test('notBeforeMs hides rows admitted before the instant and ambiguous legacy rows', async () => {
+    const old = await seed({
+      from: 'reborn@test.example',
+      subject: 'old',
+      rateLimitAt: new Date(Date.now() - 10_000).toISOString(),
+    });
+    const boundary = Date.now() - 5_000;
+    const ambiguousLegacy = await seed({
+      from: 'reborn@test.example',
+      subject: 'ambiguous-no-admission-ts',
+    });
+    const fresh = await seed({
+      from: 'reborn@test.example',
+      subject: 'new',
+      rateLimitAt: new Date(boundary + 1_000).toISOString(),
+    });
+    const all = await querySendLog({ address: 'reborn@test.example', limit: 20 });
+    expect(all.items.map((row) => row.id).sort()).toEqual([old.id, ambiguousLegacy.id, fresh.id].sort());
+    const filtered = await querySendLog({ address: 'reborn@test.example', limit: 20, notBeforeMs: boundary });
+    expect(filtered.items.map((row) => row.id)).toEqual([fresh.id]);
+  });
+
+  test('incarnation mismatch hides an in-flight row logged after recreation', async () => {
+    const oldIncarnation = new Date(Date.now() - 10_000).toISOString();
+    const newIncarnation = new Date(Date.now() - 5_000).toISOString();
+    // Row authorized by oldIncarnation, appended after newIncarnation was created
+    const inFlight = await seed({
+      from: 'inflight@test.example',
+      subject: 'old-inflight',
+      senderCreatedAt: oldIncarnation,
+    });
+    const current = await seed({
+      from: 'inflight@test.example',
+      subject: 'current',
+      senderCreatedAt: newIncarnation,
+    });
+    const filtered = await querySendLog({
+      address: 'inflight@test.example',
+      limit: 20,
+      notBeforeMs: Date.parse(newIncarnation),
+      incarnation: newIncarnation,
+    });
+    expect(filtered.items.map((row) => row.id)).toEqual([current.id]);
+    expect(filtered.items.map((row) => row.id)).not.toContain(inFlight.id);
+  });
+
+  test('legacy row without senderCreatedAt uses rateLimitAt admission time', async () => {
+    const before = new Date(Date.now() - 10_000).toISOString();
+    const boundary = Date.now() - 5_000;
+    // Legacy row: no senderCreatedAt, rateLimitAt before boundary, sentAt now (after boundary)
+    const legacyInFlight = await seed({
+      from: 'legacy-inflight@test.example',
+      subject: 'legacy-old',
+      rateLimitAt: before,
+    });
+    const fresh = await seed({
+      from: 'legacy-inflight@test.example',
+      subject: 'fresh',
+      rateLimitAt: new Date(boundary + 1_000).toISOString(),
+    });
+    const filtered = await querySendLog({
+      address: 'legacy-inflight@test.example',
+      limit: 20,
+      notBeforeMs: boundary,
+      incarnation: new Date(boundary).toISOString(),
+    });
+    expect(filtered.items.map((row) => row.id)).toEqual([fresh.id]);
+    expect(filtered.items.map((row) => row.id)).not.toContain(legacyInFlight.id);
   });
 });
