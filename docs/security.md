@@ -42,7 +42,7 @@ Cross-domain reuse of the same localpart is allowed. Each identity's ntfy agent 
 - **有界：** 每身份每限流窗口最多 1 条 `rate_limited`；from/to 单项 ≤254；硬上限 **10_000 行或 8MB**（先到先限，append/compact drop-oldest）。追加热路径不全量解析。
 - **UI：** Dashboard Sent 文件夹读本日志，不再用 IMAP From 匹配（那条路径对 API 发送几乎永远为空且误导）。
 - **INBOX：** 本路径不 IMAP-append 副本，不污染 unseen / Overview。
-- **ACL：** admin 可全量或按 from 筛；identity 只能看自己的 from，看他人 403。
+- **ACL：** admin 可全量或按 from 筛；identity 只能看自己的 from，看他人 403。受限身份票查询列表和详情都需要 `messages:send`，仅有 `read:messages` 返回 403。
 - **纪律：** 单写者、0600、tmp+fsync+rename+目录 fsync（含首次创建）、corrupt fail-closed、30 天 sweeper。
 
 ## Optional outbound compliance archive (#72)
@@ -197,16 +197,16 @@ Catch-all 信箱里，身份之间的读边界是**精确整邮箱**匹配（禁
 
 `/mcp` 审计行按 caller 分清：OAuth → `clientId`+`grantId`+`address`；`oa_` → `address`；admin → `address: "admin"`（仅 attribution；REST 侧 actor 行为另案，不在此改）。
 
-### 25 tools / 二十五工具四级分层
+### 26 tools / 二十六工具四级分层
 
 | 级别 | 工具 | 策略要点 |
 | --- | --- | --- |
-| read | mail_list_messages, mail_read_message, mail_wait_for, mail_list_identities, mail_webhook_list, notify_check, task_list, task_get, task_list_children | 观测 |
+| read | mail_list_messages, mail_read_message, mail_wait_for, mail_list_identities, mail_webhook_list, notify_check, security_checks, task_list, task_get, task_list_children | 观测 |
 | minimal | mail_mark_seen, mail_webhook_delete, mail_webhook_disable, task_create | 轻状态变更 |
 | contained | mail_send, mail_webhook_test, task_update, task_decide, task_claim, task_renew, task_release, notify_agent, notify_user | 外发 / 唤醒 |
 | critical | mail_new_identity, mail_webhook_create, notify_verify | **OAuth 票 deny-by-default（403）**；`oa_` 走 REST scope；admin 全通 |
 
-这份 25 tools 清单取代先前的 20 tools 清单；三项 task lease 调用均为 `contained`，直接子任务查询 `task_list_children` 为 `read`。
+这份 26 tools 清单取代先前的 25 tools 清单；三项 task lease 调用均为 `contained`，直接子任务查询 `task_list_children` 为 `read`。
 
 新工具须在注册处声明 tier；未声明 → 注册即报错，HTTP 对未知工具名 403（default deny）。
 分层 / 限量 / 写审计**仅强制于 `POST /mcp`**（含拒绝 JSON-RPC batch）；stdio 不拦；`/v1` 既有 REST ACL 不变（OAuth 直打 REST 仍受 identity scope 约束，但不走本表 critical 预检）。

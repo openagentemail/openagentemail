@@ -73,7 +73,8 @@ const pushTierSchema = z
 
 const rotateTokenSchema = z
   .object({
-    scopes: z.unknown(),
+    scopes: z.unknown().optional(),
+    cascadeChildren: z.boolean().optional(),
   })
   .strict();
 
@@ -527,13 +528,17 @@ export const identitiesRoute = new Hono()
     const denied = requireAdmin(c);
     if (denied) return denied;
     const address = c.req.param('address').toLowerCase();
-    const existing = findIdentity(address);
-    if (!existing) return c.json({ error: 'not_found' }, 404);
+    if (!findIdentity(address)) return c.json({ error: 'not_found' }, 404);
 
     // Empty body preserves existing scopes (aligned with UI rotate).
     // Explicit {"scopes": null} resets to an unscoped full-permission token.
     let requestedScopes: string[] | null | undefined = undefined;
+    let cascadeChildren = false;
     const text = await c.req.text();
+    // Re-read after the await: the identity may have been deleted (or deleted and
+    // recreated with a different parentIdentity) while the body was being read.
+    const existing = findIdentity(address);
+    if (!existing) return c.json({ error: 'not_found' }, 404);
     if (text.trim().length > 0) {
       let body: unknown;
       try {
@@ -545,8 +550,17 @@ export const identitiesRoute = new Hono()
       if (!parsed.success) {
         return c.json({ error: 'invalid_request', details: parsed.error.issues }, 400);
       }
+      // A non-empty body with neither field (e.g. {}) keeps its previous 400; a body
+      // without scopes is only accepted when it carries the new cascadeChildren option.
+      if (parsed.data.scopes === undefined && parsed.data.cascadeChildren === undefined) {
+        return c.json({ error: 'invalid_request', details: 'scopes is required' }, 400);
+      }
+      if (existing.parentIdentity && parsed.data.cascadeChildren !== undefined) {
+        return c.json({ error: 'invalid_request', details: 'cascadeChildren is only valid for parents' }, 400);
+      }
+      cascadeChildren = parsed.data.cascadeChildren === true;
       // #275 R1 F3 / R3 F12a：子身份 rotate 施加白名单 + 子⊆父；拒 unscoped；父缺失拒
-      if (existing.parentIdentity) {
+      if (existing.parentIdentity && parsed.data.scopes !== undefined) {
         if (parsed.data.scopes === null) {
           return c.json(
             {
@@ -576,7 +590,7 @@ export const identitiesRoute = new Hono()
         requestedScopes = childResult.scopes;
       } else if (parsed.data.scopes === null) {
         requestedScopes = null;
-      } else {
+      } else if (parsed.data.scopes !== undefined) {
         const validated = validateScopesInput(parsed.data.scopes);
         if (!validated.ok) {
           return c.json({ error: validated.error, details: validated.details }, 400);
@@ -588,9 +602,12 @@ export const identitiesRoute = new Hono()
     // Atomic read-modify-write in the store layer snapshots prevScopes, updates token/scopes,
     // and saves in a single operation, eliminating the implicit "no intervening await" assumption.
     // #275 R4 F15：store 层子约束为最后防线（空 body / 路由检查绕过时仍拒）
-    const rotated = rotateIdentityTokenDetailed(address, requestedScopes);
+    const rotated = rotateIdentityTokenDetailed(address, requestedScopes, { cascadeChildren });
     if (!rotated.ok) {
       if (rotated.error === 'not_found') return c.json({ error: 'not_found' }, 404);
+      if (rotated.error === 'children_exceed_new_scopes') {
+        return c.json({ error: rotated.error, children: rotated.children }, rotated.status);
+      }
       if (rotated.error === 'child_parent_missing') {
         return c.json(
           { error: 'invalid_request', details: rotated.details },
@@ -613,9 +630,20 @@ export const identitiesRoute = new Hono()
       });
     }
 
+    for (const child of rotated.narrowedChildren ?? []) {
+      recordAuditEvent({
+        event: 'identity.scopes.narrow',
+        ...child,
+        parentIdentity: address,
+        outcome: 'ok',
+        ip: clientIp(c),
+      });
+    }
+
     return c.json({
       address,
       token,
+      ...(rotated.narrowedChildren ? { narrowedChildren: rotated.narrowedChildren.length } : {}),
       ...(updatedScopes !== undefined ? { scopes: updatedScopes } : {}),
     });
   })
