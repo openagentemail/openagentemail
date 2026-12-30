@@ -1,9 +1,20 @@
-import { expect, test } from 'bun:test';
-import { simpleParser } from 'mailparser';
-import { parseMailForExtraction } from '../src/lib/parse-mail.ts';
-import { extractOtp } from '../src/lib/otp.ts';
-import { toDetail } from '../src/lib/imap.ts';
-import { MAX_EMAIL_HTML_LENGTH } from '../src/lib/sanitize-email-html.ts';
+// imap.ts 依赖 config 单例：必须先设 env 再动态 import，否则本文件若排在
+// 全量测试前面，config 解析抛错会毒化后续所有文件（TDZ 级联）。
+process.env.DOMAIN = 'test.example';
+process.env.API_KEYS = 'admin-parse-mail-key';
+process.env.IMAP_USER = 'agent@test.example';
+process.env.IMAP_PASS = 'imap-secret';
+process.env.SMTP_USER = 'agent@test.example';
+process.env.SMTP_PASS = 'smtp-secret';
+process.env.TASK_SIGNING_SECRET = 'parse-mail-task-signing-secret-32ch';
+process.env.WEBHOOK_SIGNING_SECRET = 'parse-mail-webhook-signing-secret32';
+
+const { expect, test } = await import('bun:test');
+const { simpleParser } = await import('mailparser');
+const { parseMailForExtraction } = await import('../src/lib/parse-mail.ts');
+const { extractOtp } = await import('../src/lib/otp.ts');
+const { toDetail } = await import('../src/lib/imap.ts');
+const { MAX_EMAIL_HTML_LENGTH } = await import('../src/lib/sanitize-email-html.ts');
 
 test('oversized HTML fallback preserves plain text with inline images', async () => {
   const source = Buffer.from([
