@@ -11,6 +11,10 @@ process.env.IMAP_USER = 'agent@test.example';
 process.env.IMAP_PASS = 'imap-secret';
 process.env.SMTP_USER = 'agent@test.example';
 process.env.SMTP_PASS = 'smtp-secret';
+// config 单例只解析一次：本文件若先跑，缺 secret 会让 taskSigningSecret
+// 回退到短 SMTP_PASS，毒化后续 identity-delete 的 webhook 派生。
+process.env.TASK_SIGNING_SECRET = 'ui-scoped-rotate-task-secret-32chars';
+process.env.WEBHOOK_SIGNING_SECRET = 'ui-scoped-rotate-webhook-secret-32ch';
 process.env.DATA_DIR = mkdtempSync(join(tmpdir(), 'oae-ui-scoped-rot-'));
 
 const { describe, expect, test } = await import('bun:test');
@@ -128,5 +132,55 @@ describe('#275 R4 F15 UI rotate 子约束', () => {
         details: 'child identity cannot be reset to an unscoped token',
       },
     });
+  });
+});
+
+describe('Item 28: UI rotate and children exceeding parent scopes', () => {
+  test('UI rotate of a scoped parent whose child already exceeds it -> 409, nothing changes', async () => {
+    const { app, cookie } = adminUiApp();
+    const headers = { cookie, origin: 'http://localhost' };
+    // Legacy/stale state: parent only has read:messages, child still holds messages:send.
+    const parent = createIdentity({
+      localpart: 'ui-i28-parent',
+      scopes: ['identities:create', 'read:messages'],
+    })!;
+    const child = createIdentity({
+      localpart: 'ui-i28-child',
+      parentIdentity: parent.identity.address,
+      scopes: ['read:messages', 'messages:send'],
+    })!;
+    const res = await app.request(
+      'http://localhost/ui/api/identities/' + encodeURIComponent(parent.identity.address) + '/token',
+      { method: 'POST', headers },
+    );
+    expect(res.status).toBe(409);
+    expect(await res.json()).toEqual({
+      error: 'children_exceed_new_scopes',
+      children: [child.identity.address],
+    });
+    expect(findIdentity(parent.identity.address)?.tokenHash).toBe(parent.identity.tokenHash);
+    expect(findIdentity(parent.identity.address)?.scopes).toEqual(['identities:create', 'read:messages']);
+    expect(findIdentity(child.identity.address)?.tokenHash).toBe(child.identity.tokenHash);
+    expect(findIdentity(child.identity.address)?.scopes).toEqual(['read:messages', 'messages:send']);
+  });
+
+  test('UI rotate of a scoped parent whose children are within its scopes -> 200', async () => {
+    const { app, cookie } = adminUiApp();
+    const headers = { cookie, origin: 'http://localhost' };
+    const parent = createIdentity({
+      localpart: 'ui-i28-ok-parent',
+      scopes: ['identities:create', 'read:messages'],
+    })!;
+    createIdentity({
+      localpart: 'ui-i28-ok-child',
+      parentIdentity: parent.identity.address,
+      scopes: ['read:messages'],
+    });
+    const res = await app.request(
+      'http://localhost/ui/api/identities/' + encodeURIComponent(parent.identity.address) + '/token',
+      { method: 'POST', headers },
+    );
+    expect(res.status).toBe(200);
+    expect(findIdentity(parent.identity.address)?.tokenHash).not.toBe(parent.identity.tokenHash);
   });
 });
