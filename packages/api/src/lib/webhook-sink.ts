@@ -7,7 +7,6 @@
  */
 
 import { randomUUID } from 'node:crypto';
-import { simpleParser } from 'mailparser';
 import type { FetchMessageObject } from 'imapflow';
 import { config } from './config.ts';
 import type {
@@ -19,6 +18,7 @@ import type {
 } from './event-dispatcher.ts';
 import { messageRecipients } from './imap.ts';
 import { classifyAutoSubmitted, type AutoSubmitted } from './auto-submitted.ts';
+import { parseMailForExtraction } from './parse-mail.ts';
 import { extractOtp, htmlToText } from './otp.ts';
 import {
   enqueueWebhookDelivery,
@@ -199,7 +199,7 @@ export function createWebhookSink(watermark: SinkWatermark = {}): EventSink {
 
       if (message.source) {
         try {
-          const parsed = await simpleParser(message.source);
+          const { parsed, text: bodyText, html } = await parseMailForExtraction(message.source);
           if (typeof parsed.subject === 'string') subject = parsed.subject;
           if (parsed.from?.value?.[0]?.address) {
             fromAddress = parsed.from.value[0].address;
@@ -219,11 +219,9 @@ export function createWebhookSink(watermark: SinkWatermark = {}): EventSink {
             rfc822MessageId = parsed.messageId;
           }
 
-          const parsedText = (parsed.text ?? '').trim();
-          const htmlText = parsed.html ? htmlToText(parsed.html) : '';
-          text = parsedText || htmlText;
+          text = bodyText.trim() || (html ? htmlToText(html) : '');
 
-          const otp = extractOtp(text, parsed.html || undefined);
+          const otp = extractOtp(text, html);
           securityCodes = otp.codes;
           links = otp.links;
 

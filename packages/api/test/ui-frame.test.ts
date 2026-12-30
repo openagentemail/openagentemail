@@ -9,6 +9,8 @@ process.env.IMAP_USER = 'agent@test.example';
 process.env.IMAP_PASS = 'imap-secret';
 process.env.SMTP_USER = 'agent@test.example';
 process.env.SMTP_PASS = 'smtp-secret';
+process.env.TASK_SIGNING_SECRET = 'ui-frame-task-signing-secret-32chars';
+process.env.WEBHOOK_SIGNING_SECRET = 'ui-frame-webhook-signing-secret32';
 
 const { Hono } = await import('hono');
 const { UiSessionStore } = await import('../src/lib/ui-session.ts');

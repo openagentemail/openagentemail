@@ -12,8 +12,7 @@
 
 import { ImapFlow } from 'imapflow';
 import type { FetchMessageObject, MessageEnvelopeObject } from 'imapflow';
-import { simpleParser } from 'mailparser';
-import type { AddressObject } from 'mailparser';
+import type { AddressObject, ParsedMail } from 'mailparser';
 import { config } from './config.ts';
 import {
   canonicalizeMailUidValidity,
@@ -33,7 +32,8 @@ import {
   type MailSource,
 } from './mail-stamp.ts';
 import { extractHttpLinks, extractOtp, htmlToText, type OtpExtraction } from './otp.ts';
-import { MAX_EMAIL_HTML_LENGTH } from './sanitize-email-html.ts';
+import { parseMailForExtraction } from './parse-mail.ts';
+import { capEmailHtml } from './sanitize-email-html.ts';
 import { hasSentMessageId, normalizeMessageId } from './sent-registry.ts';
 import { truncateUtf8Bytes } from './utf8-truncate.ts';
 import {
@@ -76,6 +76,8 @@ export interface MessageDetail {
   date: string;
   text: string;
   html?: string;
+  /** Set when raw or CID-expanded HTML exceeds MAX_EMAIL_HTML_LENGTH. */
+  htmlTooLarge?: boolean;
   otp: OtpExtraction;
   links: string[];
   /**
@@ -786,10 +788,6 @@ function makeSnippet(text: string, max = 140): string {
   return flat.length > max ? `${flat.slice(0, max)}…` : flat;
 }
 
-async function parseSource(source: Buffer) {
-  return simpleParser(source);
-}
-
 /** 从 mailparser 的 AddressObject（或数组）抽出邮箱列表，供 stamp 重算。 */
 function addressList(value: AddressObject | AddressObject[] | undefined): string[] {
   if (!value) return [];
@@ -807,7 +805,7 @@ function addressList(value: AddressObject | AddressObject[] | undefined): string
  * 按与 sendMail 相同的字段规约，从已解析邮件重算并比对 X-OA-Mail-Stamp。
  * 任何不确定（无头 / 坏头 / 字段缺失 / 正文被换）→ external。
  */
-function sourceFromParsed(parsed: Awaited<ReturnType<typeof parseSource>>): MailSource {
+function sourceFromParsed(parsed: ParsedMail): MailSource {
   const stampRaw = parsed.headers.get('x-oa-mail-stamp');
   const stamp = typeof stampRaw === 'string' ? stampRaw : undefined;
   const fromAddrs = addressList(parsed.from);
@@ -824,11 +822,17 @@ function sourceFromParsed(parsed: Awaited<ReturnType<typeof parseSource>>): Mail
   return classifyMailSource(stamp, fields, config.taskSigningSecret);
 }
 
-export function toDetail(uid: number, parsed: Awaited<ReturnType<typeof parseSource>>): MessageDetail {
-  const text = (parsed.text ?? '').trim() || (parsed.html ? htmlToText(parsed.html) : '');
+export function toDetail(
+  uid: number,
+  parsed: ParsedMail,
+  bodyText?: string,
+  htmlOversized = false,
+): MessageDetail {
   const html = typeof parsed.html === 'string' ? parsed.html : undefined;
-  const extractableHtml =
-    html && html.length <= MAX_EMAIL_HTML_LENGTH ? html : undefined;
+  const extractableHtml = htmlOversized ? undefined : capEmailHtml(html);
+  // Direct callers without the source cannot recover plain text from oversized mail.
+  const fallback = html && !extractableHtml ? '' : parsed.text ?? '';
+  const text = (bodyText ?? fallback).trim() || (extractableHtml ? htmlToText(extractableHtml) : '');
   const toText = Array.isArray(parsed.to)
     ? parsed.to.map((a) => a.text).join(', ')
     : (parsed.to?.text ?? '');
@@ -844,6 +848,7 @@ export function toDetail(uid: number, parsed: Awaited<ReturnType<typeof parseSou
     date: (parsed.date ?? new Date(0)).toISOString(),
     text,
     ...(html ? { html } : {}),
+    ...(html && (htmlOversized || !extractableHtml) ? { htmlTooLarge: true } : {}),
     otp,
     links: extractHttpLinks(text, extractableHtml),
     source: sourceFromParsed(parsed),
@@ -946,10 +951,8 @@ async function buildMessageSummaries(
     const full = await client.fetchOne(msg.uid, { source: true }, { uid: true });
     if (full && full.source) {
       try {
-        const parsed = await parseSource(full.source);
-        const text =
-          (parsed.text ?? '').trim() || (parsed.html ? htmlToText(parsed.html) : '');
-        const html = typeof parsed.html === 'string' ? parsed.html : undefined;
+        const { parsed, text: bodyText, html } = await parseMailForExtraction(full.source);
+        const text = bodyText.trim() || (html ? htmlToText(html) : '');
         snippet = makeSnippet(text);
         const otp = extractOtp(text, html);
         hasOtp = otp.codes.length > 0 || otp.links.length > 0;
@@ -1174,8 +1177,8 @@ async function getMessageWith(
   if (!Number.isInteger(uid) || uid <= 0) return null;
   const msg = await client.fetchOne(uid, { source: true, envelope: true, headers: ['delivered-to'] }, { uid: true });
   if (!msg || !msg.source || !messageAccessibleToAddress(msg, address)) return null;
-  const parsed = await parseSource(msg.source);
-  return toDetail(msg.uid, parsed);
+  const { parsed, text, htmlOversized } = await parseMailForExtraction(msg.source);
+  return toDetail(msg.uid, parsed, text, htmlOversized);
 }
 
 export async function getMessage(

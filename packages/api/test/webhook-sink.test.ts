@@ -152,6 +152,43 @@ describe('webhook-sink: Dispatcher Sink Wiring (§11.4, §6.2, §6.3, Item 9)', 
     expect(row.outcome).toBe('pending');
   });
 
+  test.each(['text/html', 'multipart/alternative'])('oversized HTML contributes neither preview text nor OTP links (%s)', async (type) => {
+    const sub = createWebhookSubscription({
+      url: 'https://consumer.example/hook',
+      events: ['mail.received'],
+      contentScope: 'preview',
+      address: 'agent@test.example',
+    });
+    const html = 'Your code is 482731 <a href="https://example.com/verify">Verify</a>' +
+      'x'.repeat(512 * 1024);
+    const raw = 'To: agent@test.example\r\n' + (type === 'text/html'
+      ? 'Content-Type: text/html\r\n\r\n' + html
+      : 'Content-Type: multipart/alternative; boundary=oae\r\n\r\n' +
+        '--oae\r\nContent-Type: text/plain\r\n\r\n   \r\n' +
+        '--oae\r\nContent-Type: text/html\r\n\r\n' + html + '\r\n--oae--\r\n');
+    await createWebhookSink().handleMail!({
+      type: 'mail.received',
+      message: {
+        uid: 102,
+        internalDate: new Date(),
+        flags: new Set(),
+        envelope: {
+          from: [{ address: 'sender@external.example' }],
+          to: [{ address: 'agent@test.example' }],
+          subject: 'Oversized HTML',
+        },
+        source: Buffer.from(raw),
+      },
+      uidValidity: 42n,
+    });
+    const [row] = readAllDeliveryLogRows();
+    const job = deliveryQueue.peekJobForTests(sub.id, row.eventId, row.runId);
+    const { data } = JSON.parse(job!.payloadBuilder(sub).body);
+    expect(data.textPreview).toBe('');
+    expect(data.securityCodes).toEqual([]);
+    expect(data.links).toEqual([]);
+  });
+
   test('R7: handleMail wraps store-corrupt as a service failure', async () => {
     const sink = createWebhookSink();
     setWebhooksFailClosedForTests(true);

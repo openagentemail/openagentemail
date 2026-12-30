@@ -8,7 +8,6 @@
  * read authorization; a watcher must never invent a second interpretation.
  */
 
-import { simpleParser } from 'mailparser';
 import type { FetchMessageObject, ImapFlow } from 'imapflow';
 import { config } from './config.ts';
 import {
@@ -30,6 +29,7 @@ import {
 import {
   buildAlnumMaskRe,
   canonicalDigits,
+  collectMetaAlnumForms,
   extractBodyAlnumCodes,
   extractHttpLinks,
   extractMetaAlnumCodes,
@@ -39,9 +39,10 @@ import {
   isDisplayableAlnumCode,
   isMetaAlnumOtpForm,
   maskNormalizedHttpUrls,
+  nfkcWithSourceMap,
   otpCodeRunRe,
 } from './otp.ts';
-import { MAX_EMAIL_HTML_LENGTH } from './sanitize-email-html.ts';
+import { parseMailForExtraction } from './parse-mail.ts';
 import { approvalEventForWatcher } from './tasks.ts';
 import { truncateUtf8Bytes } from './utf8-truncate.ts';
 import {
@@ -160,6 +161,7 @@ export type WatcherWatermark = {
 };
 
 export type MailContentExtras = {
+  htmlOversized?: boolean;
   subject: string;
   from: string;
   preview: string;
@@ -369,6 +371,111 @@ export function boundPushMessage(body: string, maxBytes = PUSH_MESSAGE_MAX_BYTES
 }
 
 /**
+ * Mask standalone and embedded code-shaped alnum runs (including overlong
+ * space/tight/colon/underscore-delimited runs like `US-UK-CA-WX-12` or
+ * `US UK CA ABCD YZ`) when oversized HTML was skipped. All candidate spans are
+ * collected against the original text and merged before replacement so earlier
+ * matches cannot destroy neighboring tokens and leave a partial code visible.
+ * Used only for tier-2 masking, never for OTP classification.
+ */
+function maskOversizedAlnumRuns(metaText: string): string {
+  if (!metaText) return metaText;
+  const spans: Array<{ start: number; end: number }> = [];
+  const addSpan = (start: number, end: number) => {
+    if (end > start) spans.push({ start, end });
+  };
+  const ALNUM_TOK_RE = /[A-Za-z0-9\uFF10-\uFF19\uFF21-\uFF3A\uFF41-\uFF5A]+/g;
+  // Unbounded-group-count run matchers per separator family so overlong chains
+  // (5+ groups or 9+ single-char tokens) are scanned whole for qualifying subruns.
+  const RUN_MATCHERS = [
+    /[A-Za-z0-9\uFF10-\uFF19\uFF21-\uFF3A\uFF41-\uFF5A]+(?:[ \t\u00a0\u2009\u202f\u3000]+[A-Za-z0-9\uFF10-\uFF19\uFF21-\uFF3A\uFF41-\uFF5A]+)+/g,
+    /[A-Za-z0-9\uFF10-\uFF19\uFF21-\uFF3A\uFF41-\uFF5A]+(?:[ \t]*[-–—\u2010-\u2015\u2212\u00b7•/.][ \t]*[A-Za-z0-9\uFF10-\uFF19\uFF21-\uFF3A\uFF41-\uFF5A]+)+/g,
+    /[A-Za-z0-9\uFF10-\uFF19\uFF21-\uFF3A\uFF41-\uFF5A]+(?::+[A-Za-z0-9\uFF10-\uFF19\uFF21-\uFF3A\uFF41-\uFF5A]+)+/g,
+    /[A-Za-z0-9\uFF10-\uFF19\uFF21-\uFF3A\uFF41-\uFF5A]+(?:_+[A-Za-z0-9\uFF10-\uFF19\uFF21-\uFF3A\uFF41-\uFF5A]+)+/g,
+    /[A-Za-z0-9\uFF10-\uFF19\uFF21-\uFF3A\uFF41-\uFF5A]+(?:[ \t\u00a0\u2009\u202f\u3000]*[-–—\u2010-\u2015\u2212\u00b7•/.][ \t\u00a0\u2009\u202f\u3000]*|[ \t\u00a0\u2009\u202f\u3000]+)[A-Za-z0-9\uFF10-\uFF19\uFF21-\uFF3A\uFF41-\uFF5A]+(?:(?:[ \t\u00a0\u2009\u202f\u3000]*[-–—\u2010-\u2015\u2212\u00b7•/.][ \t\u00a0\u2009\u202f\u3000]*|[ \t\u00a0\u2009\u202f\u3000]+)[A-Za-z0-9\uFF10-\uFF19\uFF21-\uFF3A\uFF41-\uFF5A]+)*/g,
+  ];
+  const scanText = (
+    text: string,
+    mapSpan?: (start: number, end: number) => { start: number; end: number } | null,
+  ) => {
+    const consider = (start: number, end: number) => {
+      const mapped = mapSpan ? mapSpan(start, end) : { start, end };
+      if (!mapped) return;
+      const slice = metaText.slice(mapped.start, mapped.end);
+      if (isMetaAlnumOtpForm(slice) && isDisplayableAlnumCode(slice)) {
+        addSpan(mapped.start, mapped.end);
+      }
+    };
+    // 1. Standalone candidates (continuous + bounded delimited)
+    collectMetaAlnumForms(text, (_form, start, end) => consider(start, end));
+    // 2. Bounded subruns inside any delimited run (including overlong chains)
+    for (const re of RUN_MATCHERS) {
+      for (const m of text.matchAll(re)) {
+        const run = m[0]!;
+        const runStart = m.index ?? 0;
+        const toks: Array<{ start: number; end: number }> = [];
+        for (const tok of run.matchAll(ALNUM_TOK_RE)) {
+          const s = runStart + (tok.index ?? 0);
+          toks.push({ start: s, end: s + tok[0]!.length });
+        }
+        if (toks.length < 2) continue;
+        for (let i = 0; i < toks.length; i += 1) {
+          for (let len = 2; len <= 8 && i + len <= toks.length; len += 1) {
+            // Delimited OTP groups are 1–4 chars each; longer words (e.g. "Reference")
+            // are prose context, not part of a delimited code.
+            let allShort = true;
+            for (let k = i; k < i + len; k += 1) {
+              if (toks[k]!.end - toks[k]!.start > 4) {
+                allShort = false;
+                break;
+              }
+            }
+            if (!allShort) break;
+            consider(toks[i]!.start, toks[i + len - 1]!.end);
+          }
+        }
+      }
+    }
+  };
+  // Numeric code runs join the same span set before merging, so an alnum
+  // span cannot consume the tail of `123:456` and leave `123` visible.
+  for (const m of metaText.matchAll(otpCodeRunRe())) {
+    const start = m.index ?? 0;
+    addSpan(start, start + m[0].length);
+  }
+  scanText(metaText);
+  const { normalized, map } = nfkcWithSourceMap(metaText);
+  if (normalized !== metaText) {
+    scanText(normalized, (start, end) => {
+      const sourceStart = map[start]!;
+      const sourceEnd = end < normalized.length ? map[end]! : metaText.length;
+      return sourceEnd > sourceStart ? { start: sourceStart, end: sourceEnd } : null;
+    });
+  }
+  if (spans.length === 0) return metaText;
+  spans.sort((a, b) => a.start - b.start || b.end - a.end);
+  const merged: Array<{ start: number; end: number }> = [spans[0]!];
+  for (let i = 1; i < spans.length; i += 1) {
+    const cur = spans[i]!;
+    const prev = merged[merged.length - 1]!;
+    if (cur.start <= prev.end) {
+      if (cur.end > prev.end) prev.end = cur.end;
+    } else {
+      merged.push({ ...cur });
+    }
+  }
+  let out = '';
+  let cursor = 0;
+  for (const span of merged) {
+    out += metaText.slice(cursor, span.start) + '•••';
+    cursor = span.end;
+  }
+  out += metaText.slice(cursor);
+  return out;
+}
+
+
+/**
  * Mask already-extracted OTP codes/links in metadata text for tier-2 pushes.
  * Links: normalize via validatedHttpUrl then replace original spelling
  * (maskNormalizedHttpUrls). Alnum codes (F77/F83/F91/F95): exact-form
@@ -470,10 +577,12 @@ export function maskTier2Metadata(
   // maskCodes by surface form — no KEYWORD_WINDOW / body confirmation.
   // Side effects: strong-cue subject can mask years/order ids and a digit run
   // only in From when Subject carries the cue — privacy over readability.
-  const strongMetaCue = hasStrongOtpCue(metaText);
-  // Alnum meta extract is **per field** (each needs its own strong cue) so a
-  // cue on Subject does not treat From localparts like `auth`/`example` as
-  // letter-only OTPs under F101 case-insensitive continuous matching.
+  // Skipped HTML could have confirmed any code in either field, even with
+  // a plain alternative. Relax cue checks only for masking, never classification.
+  const maskAllDigits = extras.htmlOversized || hasStrongOtpCue(metaText);
+  // When oversized HTML is excluded, conservatively mask code-shaped alnum
+  // tokens (the exact set bodyAlnumCueWindows could have extracted) without
+  // masking ordinary sender/subject words like `auth@example.net`.
   const maskCodes = [
     ...metaOtp.codes,
     // F138: code-shaped alnum extras enter by exact/normalized form too —
@@ -484,9 +593,15 @@ export function maskTier2Metadata(
     ),
     ...extractMetaAlnumCodes(subject),
     ...extractMetaAlnumCodes(from),
-    ...(strongMetaCue ? metaDigitSurfaces : []),
+    ...(maskAllDigits ? metaDigitSurfaces : []),
   ];
   const maskLinks = [...extras.links, ...metaHttpLinks];
+  if (extras.htmlOversized) {
+    // Mask URLs first, then collect & merge all overlapping alnum spans on the
+    // intact metadata before digit/exact-code replacement runs.
+    from = maskOversizedAlnumRuns(maskNormalizedHttpUrls(from, maskLinks));
+    subject = maskOversizedAlnumRuns(maskNormalizedHttpUrls(subject, maskLinks));
+  }
   from = maskSensitiveFragments(from, maskCodes, maskLinks);
   subject = maskSensitiveFragments(subject, maskCodes, maskLinks);
   return { from, subject };
@@ -683,17 +798,15 @@ export async function processWatchedMessage(
 
   if (message.source) {
     try {
-      const parsed = await simpleParser(message.source);
+      const { parsed, text: bodyText, html, htmlOversized } = await parseMailForExtraction(message.source);
+      extras.htmlOversized = htmlOversized;
       if (!extras.subject && typeof parsed.subject === 'string') {
         extras.subject = parsed.subject;
       }
       if (!extras.from && parsed.from?.text) {
         extras.from = parsed.from.text;
       }
-      const html = typeof parsed.html === 'string' && parsed.html.length <= MAX_EMAIL_HTML_LENGTH
-        ? parsed.html
-        : undefined;
-      const parsedText = (parsed.text ?? '').trim();
+      const parsedText = bodyText.trim();
       const htmlText = html ? htmlToText(html) : '';
       const text = parsedText || htmlText;
       const effectiveText = [text.trim(), htmlText].filter(Boolean).join('\n');

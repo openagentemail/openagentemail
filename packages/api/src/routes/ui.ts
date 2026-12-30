@@ -972,8 +972,9 @@ export function createUiApiRoutes(
       taskState: detail.taskState,
       hasHtml: Boolean(detail.html),
       htmlTooLarge:
-        typeof detail.html === 'string' &&
-        detail.html.length > MAX_EMAIL_HTML_LENGTH,
+        Boolean(detail.htmlTooLarge) ||
+        (typeof detail.html === 'string' &&
+          detail.html.length > MAX_EMAIL_HTML_LENGTH),
     });
   });
 

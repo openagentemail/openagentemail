@@ -12,6 +12,8 @@ process.env.IMAP_USER = 'agent@test.example';
 process.env.IMAP_PASS = 'imap-secret';
 process.env.SMTP_USER = 'agent@test.example';
 process.env.SMTP_PASS = 'smtp-secret';
+process.env.TASK_SIGNING_SECRET = 'wait-timeout-contract-task-signing-secret-32chars';
+process.env.WEBHOOK_SIGNING_SECRET = 'wait-timeout-contract-webhook-signing-secret32';
 process.env.DATA_DIR = mkdtempSync(join(tmpdir(), 'oae-wait-contract-'));
 process.env.UI_ENABLED = 'false';
 
