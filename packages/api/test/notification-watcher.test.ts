@@ -2062,7 +2062,7 @@ describe('mail-arrival notification watcher', () => {
   test('oversized HTML masks dot-separated chains and numeric runs whole', () => {
     const base = { from: 'auth@example.net', codes: [], links: [], preview: '', htmlOversized: true };
     expect(maskTier2Metadata({ ...base, subject: 'Reference US.UK.CA.WX.12' }).subject)
-      .not.toContain('US.UK');
+      .toBe('Reference •••');
     const colon = maskTier2Metadata({ ...base, subject: 'Order 123:456 for US' }).subject;
     expect(colon).not.toContain('123');
     expect(colon).not.toContain('456');
