@@ -61,7 +61,9 @@ export type OAuthUsedRefresh = {
   expiresAt: number;
 };
 
-export const USED_REFRESH_CAP = 10_000;
+// 只设 per-grant 上限、不设全局上限：全局拒绝会让无关 grant 的墓碑
+// 耗尽某个 grant 的轮换能力（503）。总量由 grant 数 × per-grant 上限
+// 界定，grant 创建本身需用户批准。
 export const USED_REFRESH_PER_GRANT_CAP = 1_000;
 
 type OAuthStoreFile = {
@@ -273,6 +275,14 @@ function pruneExpired(data: OAuthStoreFile, now = Date.now()): boolean {
     if (row.expiresAt <= now) {
       delete data.refresh[hash];
       changed = true;
+    }
+  }
+  if (data.usedRefresh) {
+    for (const [hash, row] of Object.entries(data.usedRefresh)) {
+      if (row.expiresAt <= now) {
+        delete data.usedRefresh[hash];
+        changed = true;
+      }
     }
   }
   return changed;
@@ -712,8 +722,9 @@ export function rotateRefreshToken(
     const used = data.usedRefresh?.[hash];
     if (used) {
       if (used.expiresAt <= now) {
+        // 过期墓碑由 pruneExpired 在 load/save 时批量清理；此处只删
+        // 内存行、不单独 save，避免逐个 lookup 重写整个 store。
         delete data.usedRefresh![hash];
-        save(data);
         return { ok: false, reason: 'not_found' };
       }
       const grant = data.grants[used.grantId];
@@ -772,7 +783,8 @@ export function rotateRefreshToken(
     }
   }
 
-  // 校验全过：先清理过期/孤儿墓碑；若达全局上限则拒绝继续轮换（不误删他客授权，也不丢弃未过期重放保护）
+  // 校验全过：先清理过期/孤儿墓碑；只按 per-grant 上限拒绝轮换，
+  // 无关 grant 的墓碑不影响本 grant（不误删他客授权，也不丢弃未过期重放保护）
   if (!data.usedRefresh) data.usedRefresh = {};
   for (const [h, u] of Object.entries(data.usedRefresh)) {
     if (u.expiresAt <= now || !data.grants[u.grantId]) {
@@ -785,7 +797,7 @@ export function rotateRefreshToken(
     for (const entry of entries) {
       if (entry.grantId === row.grantId) grantUsedCount++;
     }
-    if (grantUsedCount >= USED_REFRESH_PER_GRANT_CAP || entries.length >= USED_REFRESH_CAP) {
+    if (grantUsedCount >= USED_REFRESH_PER_GRANT_CAP) {
       return { ok: false, reason: 'used_refresh_cap' };
     }
   }

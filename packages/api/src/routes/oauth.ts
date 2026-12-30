@@ -79,10 +79,10 @@ export function buildAuthorizeRedirect(
 }
 
 function oauthErrorJson(
-  c: { json: (body: unknown, status: 400 | 401) => Response },
+  c: { json: (body: unknown, status: 400 | 401 | 503) => Response },
   error: string,
   description?: string,
-  status: 400 | 401 = 400,
+  status: 400 | 401 | 503 = 400,
 ) {
   return c.json(
     {
