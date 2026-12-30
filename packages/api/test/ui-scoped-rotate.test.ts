@@ -11,6 +11,10 @@ process.env.IMAP_USER = 'agent@test.example';
 process.env.IMAP_PASS = 'imap-secret';
 process.env.SMTP_USER = 'agent@test.example';
 process.env.SMTP_PASS = 'smtp-secret';
+// config 单例只解析一次：本文件若先跑，缺 secret 会让 taskSigningSecret
+// 回退到短 SMTP_PASS，毒化后续 identity-delete 的 webhook 派生。
+process.env.TASK_SIGNING_SECRET = 'ui-scoped-rotate-task-secret-32chars';
+process.env.WEBHOOK_SIGNING_SECRET = 'ui-scoped-rotate-webhook-secret-32ch';
 process.env.DATA_DIR = mkdtempSync(join(tmpdir(), 'oae-ui-scoped-rot-'));
 
 const { describe, expect, test } = await import('bun:test');
