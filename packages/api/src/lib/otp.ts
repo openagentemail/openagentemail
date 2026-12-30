@@ -4,6 +4,7 @@
  *
  * - codes: 4–8 digit sequences that appear near a keyword
  *   (code / verification / otp / passcode / 验证码 / 动态码 / ...).
+ *   Also accepts displayable alphanumeric forms near strong OTP cues.
  * - links: URLs (from the HTML part's anchors or bare URLs in text) whose
  *   URL or anchor text matches verif|confirm|activate|reset|signin|login.
  */
@@ -1103,15 +1104,865 @@ export interface OtpExtraction {
   links: string[];
 }
 
-/** Full extraction: codes from text, links from text + HTML. */
-export function extractOtp(text: string, html?: string): OtpExtraction {
-  const effectiveText = [text.trim(), html ? htmlToText(html) : '']
-    .filter(Boolean)
-    .join('\n');
+/**
+ * ASCII + fullwidth Latin letters/digits only (F86). Explicit FF ranges —
+ * never `\p{L}` / Alphabetic (would swallow CJK and break glue bounds).
+ */
+const META_ALNUM_CHAR = 'A-Za-z0-9\\uFF10-\\uFF19\\uFF21-\\uFF3A\\uFF41-\\uFF5A';
+const META_ALNUM_BOUND_LEFT = `(?<![${META_ALNUM_CHAR}])`;
+const META_ALNUM_BOUND_RIGHT = `(?![${META_ALNUM_CHAR}])`;
+/** Letters only (ASCII + fullwidth) for classic space forms. */
+const META_ALNUM_LETTER = 'A-Za-z\\uFF21-\\uFF3A\\uFF41-\\uFF5A';
+/** Digits only (ASCII + fullwidth) for classic space forms / year checks. */
+const META_ALNUM_DIGIT = '0-9\\uFF10-\\uFF19';
+
+/**
+ * Continuous alnum OTP candidate (F77/F81/F86/F95/F101): 4–8
+ * alnum (ASCII and/or fullwidth). Accepted after match when mixed (letter+digit)
+ * or letter-only continuous case-insensitive (F101). Bounds exclude adjacent
+ * alnum (incl. fullwidth) so CJK-glued forms still match.
+ */
+const META_ALNUM_OTP_RE = new RegExp(
+  `${META_ALNUM_BOUND_LEFT}([${META_ALNUM_CHAR}]{4,8})${META_ALNUM_BOUND_RIGHT}`,
+  'g',
+);
+
+/**
+ * Delimited mixed alnum OTP (F84/F85/F86): 2–4 groups of 2–4 alnum
+ * (ASCII + fullwidth).
+ *
+ * Non-whitespace seps (hyphen/dash/dot/slash + fullwidth) allow 2–4 groups with F74-style
+ * mid-chain lead/tail guards.
+ *
+ * Whitespace seps (F85):
+ * - Longest run of **digit-bearing** groups (`A1 B2 C3`) so English words never
+ *   join the chain; accept 2–4 groups, reject 5+ whole.
+ * - Classic two-group letter-block (3–4 letters) + digit-block (`ABC 123`).
+ * No “tail rejects more space+alnum” half-window: consume the full run then decide.
+ *
+ * Pure-digit forms are left to the digit delimited path (≥1 letter + ≥1 digit).
+ */
+const META_ALNUM_GROUP = `[${META_ALNUM_CHAR}]{2,4}`;
+/**
+ * Split of otp.ts DELIMITED_OTP_SEP_CLASS: non-whitespace vs whitespace.
+ * F87: sep runs of 1–3 that include **at least one tight** sep so `ABC - 123`
+ * and `ABC--123` match, while pure-space chains stay on F85 paths and English
+ * `code is ABC-123` cannot glue via space-only gaps.
+ * F112: slash (ASCII + fullwidth) joins the tight class — `A1/B2` metadata
+ * codes bypassed every matcher; URLs are unaffected (link-masked first).
+ * F121: nonbreaking hyphen U+2011 and its NFKC form U+2010 join too —
+ * `AB‑12` (U+2011) published unmasked; NFKC maps U+2011 → U+2010, so the
+ * compatibility pass only recovers it when both are in the class.
+ */
+const META_ALNUM_SEP_TIGHT = '[-–—./\u2010\u2011\uFF0D\uFF0E\uFF0F]';
+const META_ALNUM_SEP_SPACE =
+  '[\\t \\u00A0\\u1680\\u2000-\\u200A\\u202F\\u205F\\u3000\\uFEFF]';
+const T = META_ALNUM_SEP_TIGHT;
+const S = META_ALNUM_SEP_SPACE;
+/** 1–3 seps with ≥1 tight char (enumerated; max length 3). */
+const META_ALNUM_SEP_RUN_WITH_TIGHT =
+  `(?:${T}|${T}${T}|${T}${T}${T}|${T}${S}|${S}${T}|${T}${S}${T}|${T}${T}${S}|${S}${T}${T}|${T}${S}${S}|${S}${T}${S}|${S}${S}${T})`;
+/**
+ * Mid-chain lead: alnum then a sep-run that ends in a tight sep
+ * (blocks `AB - CD` starting at CD; allows `is ABC-123` after a bare space).
+ */
+const META_ALNUM_LEAD_MID =
+  `(?<![${META_ALNUM_CHAR}](?:${S}|${T}){0,2}${T})`;
+// 2–4 groups with mixed sep runs that include a tight separator (F87).
+const META_ALNUM_DELIMITED_TIGHT = new RegExp(
+  `${META_ALNUM_LEAD_MID}${META_ALNUM_BOUND_LEFT}` +
+    `(${META_ALNUM_GROUP}(?:${META_ALNUM_SEP_RUN_WITH_TIGHT}${META_ALNUM_GROUP}){1,3})` +
+    `(?!${META_ALNUM_SEP_RUN_WITH_TIGHT}[${META_ALNUM_CHAR}])${META_ALNUM_BOUND_RIGHT}`,
+  'g',
+);
+/**
+ * Tight-delimited single-character chains (F105): 4–8 groups of exactly 1
+ * alnum (`A-1-B-2`). LEAD_MID + the tail guard reject 9+-group chains whole
+ * (no mid-chain restart after a tight sep). Candidate only — acceptance is
+ * the predicate: joined form must be mixed (letter+digit); letter-only chains
+ * stay rejected (delimited letter-only = F97 uppercase 2–4 groups of 2–4).
+ */
+const META_ALNUM_DELIMITED_TIGHT_SINGLE = new RegExp(
+  `${META_ALNUM_LEAD_MID}${META_ALNUM_BOUND_LEFT}` +
+    `([${META_ALNUM_CHAR}](?:${META_ALNUM_SEP_RUN_WITH_TIGHT}[${META_ALNUM_CHAR}]){3,7})` +
+    `(?!${META_ALNUM_SEP_RUN_WITH_TIGHT}[${META_ALNUM_CHAR}])${META_ALNUM_BOUND_RIGHT}`,
+  'g',
+);
+/**
+ * Bounded single-separator delimited pair (F117 colon, F124 underscore):
+ * 2–4 groups of 2–4 alnum, and 4–8 single-char chains, joined by ONE sep
+ * each. The separator stays OUT of the tight class on purpose:
+ * - colon would glue `x:ABC-123` into mid-chain blocks and URLs/versions into
+ *   unrelated matchers;
+ * - underscore is a word char — snake_case tokens (`otp_code`) would glue.
+ * Pure-digit joins (12:30) and letter-only joins (snake_case words) drop at
+ * the push() predicate; http(s) URLs are link-masked before the alnum pass.
+ */
+function boundedDelimitedMatchers(sepClass: string): { multi: RegExp; single: RegExp } {
+  /** Lead: not immediately after `alnum<sep>` (blocks mid-chain restarts). */
+  const lead = `(?<![${META_ALNUM_CHAR}]${sepClass})`;
+  return {
+    multi: new RegExp(
+      `${lead}${META_ALNUM_BOUND_LEFT}` +
+        `(${META_ALNUM_GROUP}(?:${sepClass}${META_ALNUM_GROUP}){1,3})` +
+        `(?!${sepClass}[${META_ALNUM_CHAR}])${META_ALNUM_BOUND_RIGHT}`,
+      'g',
+    ),
+    single: new RegExp(
+      `${lead}${META_ALNUM_BOUND_LEFT}` +
+        `([${META_ALNUM_CHAR}](?:${sepClass}[${META_ALNUM_CHAR}]){3,7})` +
+        `(?!${sepClass}[${META_ALNUM_CHAR}])${META_ALNUM_BOUND_RIGHT}`,
+      'g',
+    ),
+  };
+}
+
+/** Single-chain acceptance for one separator class: NFKC, split on sep runs,
+ * 4–8 groups of exactly 1 char. Mixed/letter acceptance happens in push() via
+ * isMetaAlnumOtpForm — pure-digit and letter-only chains drop there.
+ */
+function singleChainPredicate(sepClass: string): (form: string) => boolean {
+  const splitRe = new RegExp(`${sepClass}+`);
+  return (form) => {
+    const parts = form.normalize('NFKC').split(splitRe).filter(Boolean);
+    return parts.length >= 4 && parts.length <= 8 && parts.every((g) => g.length === 1);
+  };
+}
+
+/** F117: `AB:12:CD`, `A:1:B:2` (ASCII + fullwidth colon). */
+const META_ALNUM_SEP_COLON = '[:：]';
+const META_ALNUM_DELIMITED_COLON_PAIR = boundedDelimitedMatchers(META_ALNUM_SEP_COLON);
+const isPlausibleColonSingleChain = singleChainPredicate(META_ALNUM_SEP_COLON);
+/** F124: `AB_12`, `A_1_B_2` (ASCII + fullwidth underscore). */
+const META_ALNUM_SEP_UNDER = '[_＿]';
+const META_ALNUM_DELIMITED_UNDER_PAIR = boundedDelimitedMatchers(META_ALNUM_SEP_UNDER);
+const isPlausibleUnderSingleChain = singleChainPredicate(META_ALNUM_SEP_UNDER);
+/**
+ * 2–4 alnum chars that include a digit after NFKC (lookahead fixes length).
+ * Used for space runs so pure-letter English tokens are not groups.
+ */
+const META_ALNUM_GROUP_WITH_DIGIT =
+  `(?=[${META_ALNUM_CHAR}]{2,4}(?![${META_ALNUM_CHAR}]))` +
+  `(?=[${META_ALNUM_CHAR}]*[${META_ALNUM_DIGIT}])` +
+  `[${META_ALNUM_CHAR}]{2,4}`;
+// Longest space-separated digit-bearing group run (F85).
+const META_ALNUM_DELIMITED_SPACE_DIGIT = new RegExp(
+  `${META_ALNUM_BOUND_LEFT}` +
+    `(${META_ALNUM_GROUP_WITH_DIGIT}(?:${META_ALNUM_SEP_SPACE}${META_ALNUM_GROUP_WITH_DIGIT})+)` +
+    `${META_ALNUM_BOUND_RIGHT}`,
+  'g',
+);
+// Classic `ABC 123` / fullwidth (letter block 3–4 + digit block 2–4).
+const META_ALNUM_DELIMITED_SPACE_CLASSIC = new RegExp(
+  `${META_ALNUM_BOUND_LEFT}` +
+    `([${META_ALNUM_LETTER}]{3,4}${META_ALNUM_SEP_SPACE}[${META_ALNUM_DIGIT}]{2,4})` +
+    `${META_ALNUM_BOUND_RIGHT}`,
+  'g',
+);
+/**
+ * 2–4 all-caps letter groups of 2–4 (ASCII A–Z + fullwidth FF21–FF3A),
+ * space-joined (F97). Uppercase-only groups prevent English glue (`code is WX YZ`
+ * must not form one space chain). isLetterOnlyDelimitedOtp still NFKC-checks.
+ */
+const META_ALNUM_UPPER = 'A-Z\\uFF21-\\uFF3A';
+const META_ALNUM_GROUP_UPPER =
+  `(?=[${META_ALNUM_UPPER}]{2,4}(?![${META_ALNUM_CHAR}]))` +
+  `[${META_ALNUM_UPPER}]{2,4}`;
+const META_ALNUM_DELIMITED_SPACE_LETTER = new RegExp(
+  `${META_ALNUM_BOUND_LEFT}` +
+    `(${META_ALNUM_GROUP_UPPER}(?:${META_ALNUM_SEP_SPACE}${META_ALNUM_GROUP_UPPER})+)` +
+    `${META_ALNUM_BOUND_RIGHT}`,
+  'g',
+);
+/**
+ * Space-separated single-character chains (F106): `A 1 B 2`. Each internal
+ * group is a single alnum **not glued to a following alnum**, so the run
+ * cannot eat the first char of a following word (`A 1 B 2 today` stops at
+ * `2`). Unbounded consume: the whole run is matched, then the predicate
+ * accepts 4–8 groups / drops others whole (F85 doctrine). Candidate only —
+ * mixed acceptance happens in push(); pure-digit and letter-only chains drop.
+ */
+const META_ALNUM_SINGLE = `[${META_ALNUM_CHAR}](?![${META_ALNUM_CHAR}])`;
+const META_ALNUM_DELIMITED_SPACE_SINGLE = new RegExp(
+  `${META_ALNUM_BOUND_LEFT}` +
+    `([${META_ALNUM_CHAR}](?:${META_ALNUM_SEP_SPACE}+${META_ALNUM_SINGLE})+)` +
+    `${META_ALNUM_BOUND_RIGHT}`,
+  'g',
+);
+/**
+ * Mixed-separator single-character chains (F109): `A 1-B 2` — sep runs mixing
+ * whitespace and tight chars of any length between 4–8 groups of exactly 1
+ * alnum. Whole-run consume + SINGLE tail chars mirror F106: a following word's
+ * first char cannot join, and a 9+-group chain drops whole at the predicate.
+ * Pure-space chains stay F106's; push()'s seen set dedupes any overlap.
+ */
+const META_ALNUM_SEP_RUN_MIXED = `(?:${META_ALNUM_SEP_TIGHT}|${META_ALNUM_SEP_SPACE})+`;
+const META_ALNUM_DELIMITED_MIXED_SINGLE = new RegExp(
+  `${META_ALNUM_BOUND_LEFT}` +
+    `([${META_ALNUM_CHAR}](?:${META_ALNUM_SEP_RUN_MIXED}${META_ALNUM_SINGLE})+)` +
+    `${META_ALNUM_BOUND_RIGHT}`,
+  'g',
+);
+/** Split form into groups on any tight or space sep run (F97). */
+const META_ALNUM_SEP_ANY_RUN = new RegExp(
+  `(?:${META_ALNUM_SEP_TIGHT}|${META_ALNUM_SEP_SPACE})+`,
+);
+
+/** NFKC then require ≥1 Latin letter and ≥1 digit (F86 fullwidth → ASCII). */
+function isMixedAlnumOtp(form: string): boolean {
+  const nfkc = form.normalize('NFKC');
+  return /[A-Za-z]/.test(nfkc) && /[0-9]/.test(nfkc);
+}
+
+/**
+ * Code-shaped alnum form (F134–F136): mixed letter+digit, or shouted
+ * letter-only with separators stripped (`WXYZ`, `A-B-C-D`). Cue words the
+ * masking path deliberately over-extracts (`Your`, `code`, title/lowercase
+ * words) are not codes — not listed at tier 3, and per F136 not an OTP
+ * classification signal either.
+ */
+export function isDisplayableAlnumCode(form: string): boolean {
+  // A shouted cue word (`CODE`, `OTP`) labeling a real code is not itself
+  // a code — listing/waking on it is noise.
+  if ((STRONG_OTP_CUES as readonly string[]).includes(form.normalize('NFKC').toLowerCase())) {
+    return false;
+  }
+  if (isMixedAlnumOtp(form)) return true;
+  const core = form.normalize('NFKC').split(META_ALNUM_SEP_ANY_RUN).join('');
+  return /^[A-Z]{4,8}$/.test(core);
+}
+
+/**
+ * Letter-only continuous OTP for tier-2 metadata under a strong cue (F95/F101).
+ * NFKC then `/^[A-Za-z]{4,8}$/` — case-insensitive continuous tokens so
+ * lowercase/title-case codes (`abcd`, `Abcd`) mask like shouted `ABCD`.
+ * Fullwidth letters NFKC-normalize to ASCII and are covered.
+ *
+ * Scope is **continuous only**. Delimited letter-only (F97) stays all-caps:
+ * lowercase hyphens would over-mask English compounds (`sign-in`, `follow-up`).
+ *
+ * Tradeoff under the strong-cue gate: any 4–8 letter word (ready/here/valid/
+ * Pending) is masked — privacy over readability; the rest of the subject stays.
+ */
+function isLetterOnlyOtp(form: string): boolean {
+  return /^[A-Za-z]{4,8}$/.test(form.normalize('NFKC'));
+}
+
+/**
+ * Letter-only delimited OTP under a strong cue (F97): NFKC, split on tight or
+ * space sep runs, require 2–4 groups each `/^[A-Z]{2,4}$/` (uppercase only —
+ * F101 does **not** relax this). Tradeoff: all-caps acronym chains under a
+ * strong cue (`NASA HQ`, `GO NOW`) may mask — accepted for privacy.
+ *
+ * Tight path reuses META_ALNUM_DELIMITED_TIGHT; space path uses
+ * META_ALNUM_DELIMITED_SPACE_LETTER (consume full run, reject 5+ whole).
+ */
+function isLetterOnlyDelimitedOtp(form: string): boolean {
+  const parts = form
+    .normalize('NFKC')
+    .split(META_ALNUM_SEP_ANY_RUN)
+    .filter(Boolean);
+  if (parts.length < 2 || parts.length > 4) return false;
+  return parts.every((g) => /^[A-Z]{2,4}$/.test(g));
+}
+
+/**
+ * Letter-only single-char chain OTP under a strong cue (F135): NFKC, split
+ * on any sep run, 4–8 groups of exactly 1 letter. All-caps only, mirroring
+ * the delimited letter-only scope (F97) — lowercase chains (`a b c d`) stay
+ * rejected so English prose is not over-masked.
+ */
+function isLetterOnlySingleChainOtp(form: string): boolean {
+  const parts = form
+    .normalize('NFKC')
+    .split(META_ALNUM_SEP_ANY_RUN)
+    .filter(Boolean);
+  return parts.length >= 4 && parts.length <= 8 && parts.every((g) => /^[A-Z]$/.test(g));
+}
+
+/** Mixed, letter-only continuous/delimited/single-chain form (F77/F95/F97/F135). */
+export function isMetaAlnumOtpForm(form: string): boolean {
+  return (
+    isMixedAlnumOtp(form) ||
+    isLetterOnlyOtp(form) ||
+    isLetterOnlyDelimitedOtp(form) ||
+    isLetterOnlySingleChainOtp(form)
+  );
+}
+
+function splitSpaceAlnumGroups(form: string): string[] {
+  return form.split(new RegExp(META_ALNUM_SEP_SPACE)).filter(Boolean);
+}
+
+function nfkcGroup(g: string): string {
+  return g.normalize('NFKC');
+}
+
+/** Accept space letter-only run: 2–4 all-caps groups (5+ refused whole, F97). */
+function isPlausibleSpaceLetterRun(form: string): boolean {
+  return isLetterOnlyDelimitedOtp(form);
+}
+
+/**
+ * Accept a tight single-char chain (F105): NFKC, split on any sep run, 4–8
+ * groups of exactly 1 char. Mixed/letter acceptance happens in push() via
+ * isMetaAlnumOtpForm — letter-only chains pass since F135; pure-digit drops.
+ */
+function isPlausibleSingleChain(form: string): boolean {
+  const parts = form
+    .normalize('NFKC')
+    .split(META_ALNUM_SEP_ANY_RUN)
+    .filter(Boolean);
+  return parts.length >= 4 && parts.length <= 8 && parts.every((g) => g.length === 1);
+}
+
+/**
+ * Accept a space single-char chain (F106): NFKC, split on space runs, 4–8
+ * groups of exactly 1 char. Mixed/letter acceptance happens in push() via
+ * isMetaAlnumOtpForm — letter-only chains pass since F135; pure-digit drops.
+ */
+function isPlausibleSpaceSingleChain(form: string): boolean {
+  const parts = form
+    .normalize('NFKC')
+    .split(new RegExp(`${META_ALNUM_SEP_SPACE}+`))
+    .filter(Boolean);
+  return parts.length >= 4 && parts.length <= 8 && parts.every((g) => g.length === 1);
+}
+
+/** Accept a digit-bearing space run: 2–4 groups only (5+ refused whole). */
+function isPlausibleSpaceDigitRun(form: string): boolean {
+  if (!isMixedAlnumOtp(form)) return false;
+  const parts = splitSpaceAlnumGroups(form);
+  if (parts.length < 2 || parts.length > 4) return false;
+  // Digit check after NFKC so fullwidth digits count; reject year-shaped groups.
+  return parts.every((g) => {
+    const n = nfkcGroup(g);
+    return /[0-9]/.test(n) && !/^(19|20)\d{2}$/.test(n);
+  });
+}
+
+/** Accept classic two-group letter-block + digit-block (`ABC 123` / fullwidth). */
+function isPlausibleSpaceClassic(form: string): boolean {
+  if (!isMixedAlnumOtp(form)) return false;
+  const parts = splitSpaceAlnumGroups(form);
+  if (parts.length !== 2) return false;
+  const letters = nfkcGroup(parts[0]!);
+  const digits = nfkcGroup(parts[1]!);
+  if (!/^[A-Za-z]{3,4}$/.test(letters)) return false;
+  if (!/^[0-9]{2,4}$/.test(digits)) return false;
+  if (/^(19|20)\d{2}$/.test(digits)) return false;
+  return true;
+}
+
+function escapeRegExpLiteral(s: string): string {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+/**
+ * NFKC-normalize per code point, remembering for every normalized UTF-16 unit
+ * the source-unit offset it came from (F113). Per-code-point normalization is
+ * deliberate: the map only needs to be self-consistent for span recovery.
+ */
+function nfkcWithSourceMap(text: string): { normalized: string; map: number[] } {
+  const parts: string[] = [];
+  const map: number[] = [];
+  let unit = 0;
+  for (const ch of text) {
+    const norm = ch.normalize('NFKC');
+    parts.push(norm);
+    for (let k = 0; k < norm.length; k++) map.push(unit);
+    unit += ch.length;
+  }
+  return { normalized: parts.join(''), map };
+}
+
+/**
+ * Run every metadata alnum matcher on `text` and report each accepted form
+ * with its span in the scanned text. Every matcher wraps its single capture
+ * in zero-width lookarounds, so the match start is the form start.
+ */
+function collectMetaAlnumForms(
+  text: string,
+  report: (form: string, start: number, end: number) => void,
+): void {
+  const emit = (match: RegExpMatchArray) => {
+    const form = match[1]!;
+    const start = (match.index ?? 0) + match[0]!.indexOf(form);
+    report(form, start, start + form.length);
+  };
+  // Space digit-bearing runs first: whole-chain consume, then 2–4 accept / 5+ drop.
+  for (const match of text.matchAll(META_ALNUM_DELIMITED_SPACE_DIGIT)) {
+    const form = match[1]!;
+    if (!isPlausibleSpaceDigitRun(form)) continue;
+    emit(match);
+  }
+  for (const match of text.matchAll(META_ALNUM_DELIMITED_SPACE_CLASSIC)) {
+    const form = match[1]!;
+    if (!isPlausibleSpaceClassic(form)) continue;
+    emit(match);
+  }
+  // F97: space letter-only runs (`WX YZ`); 2–4 groups after full-run consume.
+  for (const match of text.matchAll(META_ALNUM_DELIMITED_SPACE_LETTER)) {
+    const form = match[1]!;
+    if (!isPlausibleSpaceLetterRun(form)) continue;
+    emit(match);
+  }
+  for (const match of text.matchAll(META_ALNUM_OTP_RE)) {
+    emit(match);
+  }
+  for (const match of text.matchAll(META_ALNUM_DELIMITED_TIGHT)) {
+    const form = match[1]!;
+    // Year-shaped pure-digit groups (Mar - 2026) — privacy-safe to skip (F87 nit).
+    const groups = form
+      .split(new RegExp(`${META_ALNUM_SEP_RUN_WITH_TIGHT}`))
+      .map((g) => g.trim())
+      .filter(Boolean);
+    if (groups.some((g) => /^(19|20)\d{2}$/.test(g.normalize('NFKC')))) continue;
+    emit(match);
+  }
+  // F105: tight single-char chains (`A-1-B-2`); mixed passes push(), pure-digit
+  // and letter-only chains drop at the predicate.
+  for (const match of text.matchAll(META_ALNUM_DELIMITED_TIGHT_SINGLE)) {
+    const form = match[1]!;
+    if (!isPlausibleSingleChain(form)) continue;
+    emit(match);
+  }
+  // F106: space single-char chains (`A 1 B 2`); same predicate split as F105.
+  for (const match of text.matchAll(META_ALNUM_DELIMITED_SPACE_SINGLE)) {
+    const form = match[1]!;
+    if (!isPlausibleSpaceSingleChain(form)) continue;
+    emit(match);
+  }
+  // F109: mixed-separator single-char chains (`A 1-B 2`); same predicate as
+  // F105 — overlaps with the tight/space matchers dedupe in push().
+  for (const match of text.matchAll(META_ALNUM_DELIMITED_MIXED_SINGLE)) {
+    const form = match[1]!;
+    if (!isPlausibleSingleChain(form)) continue;
+    emit(match);
+  }
+  // F117/F124: colon- and underscore-delimited forms (`AB:12:CD`, `AB_12` and
+  // single-char chains) — bounded matcher pairs, neither separator joins the
+  // tight class.
+  for (const pair of [
+    { sep: META_ALNUM_SEP_COLON, matchers: META_ALNUM_DELIMITED_COLON_PAIR, plausible: isPlausibleColonSingleChain },
+    { sep: META_ALNUM_SEP_UNDER, matchers: META_ALNUM_DELIMITED_UNDER_PAIR, plausible: isPlausibleUnderSingleChain },
+  ]) {
+    for (const match of text.matchAll(pair.matchers.multi)) {
+      const form = match[1]!;
+      const groups = form.split(new RegExp(`${pair.sep}+`)).filter(Boolean);
+      if (groups.some((g) => /^(19|20)\d{2}$/.test(g.normalize('NFKC')))) continue;
+      emit(match);
+    }
+    for (const match of text.matchAll(pair.matchers.single)) {
+      const form = match[1]!;
+      if (!pair.plausible(form)) continue;
+      emit(match);
+    }
+  }
+}
+
+/**
+ * Collect alnum candidates from a metadata field or body window when a strong cue is present
+ * (F77/F81 continuous + F84 tight delimited + F85 space runs + F86 fullwidth +
+ * F95 letter-only continuous + F97 letter-only delimited + F105 tight
+ * single-char chains + F106 space single-char chains + F109 mixed-separator
+ * single-char chains + F113 compatibility forms + F117 colon-delimited +
+ * F124 underscore-delimited forms). Apply isDisplayableAlnumCode before listing codes.
+ *
+ * F113: compatibility characters beyond the fullwidth ranges (Ⓐ①Ⓑ②, 𝐀𝟏𝐁𝟐)
+ * normalize to valid codes but never matched the classes above. When NFKC
+ * changes the text, the same matchers run once more on the normalized string
+ * and each hit is mapped back to its original span so masking keeps the
+ * source spelling.
+ */
+export function extractMetaAlnumCodes(metaText: string): string[] {
+  if (!metaText || !hasStrongOtpCue(metaText)) return [];
+  const codes: string[] = [];
+  const seen = new Set<string>();
+  const push = (form: string) => {
+    if (!isMetaAlnumOtpForm(form) || seen.has(form)) return;
+    seen.add(form);
+    codes.push(form);
+  };
+  collectMetaAlnumForms(metaText, (form) => push(form));
+  const { normalized, map } = nfkcWithSourceMap(metaText);
+  if (normalized !== metaText) {
+    collectMetaAlnumForms(normalized, (_form, start, end) => {
+      const sourceStart = map[start]!;
+      const sourceEnd = end < normalized.length ? map[end]! : metaText.length;
+      if (sourceEnd > sourceStart) push(metaText.slice(sourceStart, sourceEnd));
+    });
+  }
+  return codes;
+}
+
+/**
+ * One global regex that masks every exact alnum form in a single left-to-right
+ * pass (F83/F84). Forms are length-desc so longer spellings win at each
+ * position. Separators in forms (e.g. `ABC-123`) are escaped as literals.
+ * Empty input → null (caller skips). Exported for structural unit tests.
+ */
+export function buildAlnumMaskRe(forms: string[]): RegExp | null {
+  if (forms.length === 0) return null;
+  // Dedupe while preserving longest-first order for alternation priority.
+  const seen = new Set<string>();
+  const ordered: string[] = [];
+  for (const form of [...forms].sort((a, b) => b.length - a.length || a.localeCompare(b))) {
+    if (!form || seen.has(form)) continue;
+    seen.add(form);
+    ordered.push(form);
+  }
+  if (ordered.length === 0) return null;
+  const alt = ordered.map(escapeRegExpLiteral).join('|');
+  // Bounds include fullwidth alnum (F86) so we do not leave a half-run next to
+  // longer fullwidth tokens; hyphens/spaces/CJK still allow a match.
+  return new RegExp(
+    `${META_ALNUM_BOUND_LEFT}(?:${alt})${META_ALNUM_BOUND_RIGHT}`,
+    'g',
+  );
+}
+
+/** ASCII lowercase letter → fullwidth twin for cue-window surfaces (F139). */
+function toFullwidthLatin(s: string): string {
+  return s.replace(/[a-z]/g, (ch) => String.fromCodePoint(0xff41 + ch.codePointAt(0)! - 0x61));
+}
+
+/**
+ * Body window around one strong cue for alnum extraction (F139): 160
+ * code points each side covers cue-before/code-after phrasing with margin.
+ */
+const ALNUM_BODY_CUE_WINDOW = 160;
+
+/**
+ * Cue alternation for locating body windows on the ORIGINAL text (F139).
+ * Latin cues case-insensitive with word bounds; CJK cues and fullwidth-
+ * Latin spellings as substrings (hasStrongOtpCue reaches fullwidth forms
+ * through NFKC, which window finding cannot run without index drift).
+ */
+const BODY_CUE_WINDOW_SOURCE = ((): string => {
+  const latin: string[] = [];
+  const other: string[] = [];
+  for (const cue of STRONG_OTP_CUES) {
+    if (/^[a-z]+(?:-[a-z]+)*$/.test(cue)) {
+      latin.push(escapeRegExpLiteral(cue));
+      other.push(escapeRegExpLiteral(toFullwidthLatin(cue)));
+    } else {
+      other.push(escapeRegExpLiteral(cue));
+    }
+  }
+  return `\\b(?:${latin.join('|')})\\b|${other.join('|')}`;
+})();
+
+/**
+ * Bounded body windows around strong OTP cues (F139): alnum extraction
+ * runs per window, never over the whole untrusted body — one cue inside a
+ * multi-MB message must not turn every full-string regex/NFKC pass into a
+ * seconds-long stall while the single watcher awaits each message, and a
+ * shouted word far from any cue is not an OTP signal. Overlapping windows
+ * merge; a fresh regex instance per call keeps scans concurrency-safe.
+ */
+export function bodyAlnumCueWindows(text: string): string[] {
+  const windows: string[] = [];
+  const re = new RegExp(BODY_CUE_WINDOW_SOURCE, 'giu');
+  let start = -1;
+  let end = -1;
+  const isWindowTokenChar = (ch: string | undefined) =>
+    !!ch && /[A-Za-z0-9\uFF10-\uFF19\uFF21-\uFF3A\uFF41-\uFF5A\-–—./\u2010\u2011\uFF0D\uFF0E\uFF0F:：_＿]/.test(ch);
+  for (const m of text.matchAll(re)) {
+    let wStart = Math.max(0, (m.index ?? 0) - ALNUM_BODY_CUE_WINDOW);
+    let wEnd = Math.min(text.length, (m.index ?? 0) + m[0].length + ALNUM_BODY_CUE_WINDOW);
+    // Trim tokens (including tight-delimited groups like AB-12-CD) cut across a
+    // window boundary so partial fragments are not matched as standalone OTPs.
+    if (wStart > 0 && isWindowTokenChar(text[wStart - 1]) && isWindowTokenChar(text[wStart])) {
+      while (wStart < wEnd && isWindowTokenChar(text[wStart])) wStart++;
+    }
+    if (wEnd < text.length && isWindowTokenChar(text[wEnd - 1]) && isWindowTokenChar(text[wEnd])) {
+      while (wEnd > wStart && isWindowTokenChar(text[wEnd - 1])) wEnd--;
+    }
+    if (start === -1) {
+      start = wStart;
+      end = wEnd;
+    } else if (wStart <= end) {
+      end = Math.max(end, wEnd);
+    } else {
+      windows.push(text.slice(start, end));
+      start = wStart;
+      end = wEnd;
+    }
+  }
+  if (start !== -1) windows.push(text.slice(start, end));
+  return windows;
+}
+
+/** Push scans each MIME alternative independently (F137–F140). */
+export function extractBodyAlnumCodes(...texts: string[]): string[] {
+  const codes = new Set<string>();
+  for (const text of new Set(texts.filter(Boolean))) {
+    for (const window of bodyAlnumCueWindows(text)) {
+      if (!hasStrongOtpCue(window)) continue;
+      const hits: Array<{ form: string; start: number; end: number }> = [];
+      const rejectedDelimited: Array<{ start: number; end: number }> = [];
+      const consider = (form: string, start: number, end: number) => {
+        if (!isMetaAlnumOtpForm(form)) return;
+        if (!isDisplayableAlnumCode(form)) {
+          // Rejected delimited whole (ABCD-EFGH-IJKL) suppresses fragments.
+          if (form.split(DELIMITED_PART_SPLIT_RE).filter(Boolean).length >= 2) {
+            rejectedDelimited.push({ start, end });
+          }
+          return;
+        }
+        hits.push({ form, start, end });
+      };
+      collectMetaAlnumForms(window, consider);
+      const { normalized, map } = nfkcWithSourceMap(window);
+      if (normalized !== window) {
+        collectMetaAlnumForms(normalized, (_form, start, end) => {
+          const sourceStart = map[start]!;
+          const sourceEnd = end < normalized.length ? map[end]! : window.length;
+          if (sourceEnd > sourceStart) {
+            consider(window.slice(sourceStart, sourceEnd), sourceStart, sourceEnd);
+          }
+        });
+      }
+      for (const hit of hits) {
+        const isDelimited =
+          hit.form.split(DELIMITED_PART_SPLIT_RE).filter(Boolean).length >= 2;
+        if (
+          !isDelimited &&
+          rejectedDelimited.some(
+            (d) => hit.start >= d.start && hit.end <= d.end && (hit.start > d.start || hit.end < d.end),
+          )
+        ) {
+          continue;
+        }
+        codes.add(hit.form);
+      }
+    }
+  }
+  return [...codes];
+}
+
+/** Push handles alphanumeric codes separately to preserve per-field cues and numeric fragments. */
+export function extractNumericOtp(effectiveText: string, html?: string): OtpExtraction {
   return {
     codes: extractCodes(effectiveText),
     links: extractLinks(effectiveText, html),
   };
+}
+
+const ALNUM_GROUP = new RegExp(`[${META_ALNUM_CHAR}]+`, 'g');
+const OTP_WORDS = new Set<string>([...CODE_KEYWORDS, ...STRONG_OTP_CUES]);
+
+/**
+ * Push can pair a number with nearby prose ("code 1234", "1234. Do").
+ * Reject those pairs only when a numeric OTP spans whole consecutive groups
+ * and a remaining word is lowercase, title case, or a cue in any case.
+ * Uppercase non-cues such as ABC in ABC-1234 remain valid.
+ */
+function hasNumericOtpWithProse(form: string, numeric: Set<string>): boolean {
+  const groups = [...form.matchAll(ALNUM_GROUP)];
+  const hasSpace = /\s/.test(form);
+  const hasProse = groups.some(([group]) => {
+    const word = group.normalize('NFKC');
+    return OTP_WORDS.has(word.toLowerCase()) || (hasSpace && /^[A-Z]?[a-z]+$/.test(word));
+  });
+  if (!hasProse) return false;
+
+  // At most eight alphanumeric characters. Keep separators literal for
+  // delimited numeric codes and avoid scanning every OTP in the message.
+  for (const [i, first] of groups.entries()) {
+    if (!/^\p{Nd}/u.test(first[0])) continue;
+    for (const last of groups.slice(i)) {
+      if (!/^\p{Nd}/u.test(last[0])) break;
+      if (numeric.has(form.slice(first.index, last.index + last[0].length))) return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * A candidate that mixes digits with an ordinary space-separated word
+ * (lowercase or title case) or an OTP cue word in any case is prose such as
+ * "for 10" or "code 1234", not a credential. Tightly delimited codes such as
+ * "ab-12" or "Abc-123" and uppercase letter groups such as "ABC-1234" stay.
+ */
+function isProseWithNumber(form: string): boolean {
+  const groups = [...form.matchAll(ALNUM_GROUP)].map(([group]) => group.normalize('NFKC'));
+  const hasDigit = groups.some((group) => /\p{Nd}/u.test(group));
+  if (!hasDigit) return false;
+  // Single-character groups such as A-1-b-2 are a mixed code chain, not words.
+  if (groups.every((group) => [...group].length === 1)) return false;
+  const hasSpace = /\s/.test(form);
+  return groups.some(
+    (group) =>
+      [...group].length > 1 &&
+      (OTP_WORDS.has(group.toLowerCase()) || (hasSpace && /^[A-Z]?[a-z]+$/.test(group))),
+  );
+}
+
+/**
+ * A delimited candidate can swallow the next sentence ("ABC-123. Do").
+ * Return the part before the first ". " sentence break, if any.
+ */
+function trimSentenceTail(form: string): string {
+  const at = form.search(/\.\s/);
+  return at > 0 ? form.slice(0, at) : form;
+}
+
+function hasMinAlnumLength(form: string): boolean {
+  const stripped = form.normalize('NFKC').replace(/[^A-Za-z0-9]/g, '');
+  return stripped.length >= 4 && stripped.length <= 8;
+}
+
+const COMPACT_DURATION_RE =
+  /^\d+(?:ms|sec|secs|second|seconds|min|mins|minute|minutes|hr|hrs|hour|hours|day|days)$/i;
+
+const DELIMITED_PART_SPLIT_RE = new RegExp(
+  `(?:${META_ALNUM_SEP_TIGHT}|${META_ALNUM_SEP_SPACE}|${META_ALNUM_SEP_COLON}|${META_ALNUM_SEP_UNDER})+`,
+);
+
+function isCueOnlyPhrase(form: string): boolean {
+  const groups = [...form.matchAll(ALNUM_GROUP)].map(([g]) => g.normalize('NFKC'));
+  if (groups.some((g) => /\p{Nd}/u.test(g))) return false;
+  return groups.some((g) => OTP_WORDS.has(g.toLowerCase()));
+}
+
+function isCompactDuration(form: string): boolean {
+  return COMPACT_DURATION_RE.test(form.normalize('NFKC'));
+}
+
+const SENTENCE_BREAK_AFTER_ALNUM = new RegExp(
+  `(?<=[${META_ALNUM_CHAR}])([.\\uFF0E])${META_ALNUM_SEP_SPACE}+(?=[${META_ALNUM_CHAR}])`,
+  'g',
+);
+
+interface SpanCandidate {
+  form: string;
+  start: number;
+  end: number;
+}
+
+function trimLeadingColonCue(form: string): { form: string; offset: number } {
+  const m = /^([A-Za-z\uFF21-\uFF3A\uFF41-\uFF5A]+[:：])(.+)$/.exec(form);
+  if (!m) return { form, offset: 0 };
+  const prefix = m[1]!;
+  const word = prefix.slice(0, -1).normalize('NFKC').toLowerCase();
+  if (!OTP_WORDS.has(word)) return { form, offset: 0 };
+  return { form: m[2]!, offset: prefix.length };
+}
+
+function collectBodyAlnumCandidates(texts: string[], numbers: Set<string>): string[] {
+  const accepted: string[] = [];
+  const seen = new Set<string>(numbers);
+  for (const rawText of new Set(texts.filter(Boolean))) {
+    for (const window of bodyAlnumCueWindows(rawText)) {
+      if (!hasStrongOtpCue(window)) continue;
+      const rawHits: SpanCandidate[] = [];
+      // Delimited forms rejected as a whole (e.g. ABCD-EFGH-IJKL, core >8)
+      // still suppress their continuous fragments below.
+      const rejectedDelimitedSpans: Array<{ start: number; end: number }> = [];
+      const pushHit = (rawForm: string, start: number, end: number) => {
+        if (!isMetaAlnumOtpForm(rawForm) || !isDisplayableAlnumCode(rawForm)) {
+          if (rawForm.split(DELIMITED_PART_SPLIT_RE).filter(Boolean).length >= 2) {
+            rejectedDelimitedSpans.push({ start, end });
+          }
+          return;
+        }
+        let form = rawForm;
+        let s = start;
+        let e = end;
+        if (isProseWithNumber(form)) {
+          const colonTrimmed = trimLeadingColonCue(form);
+          if (colonTrimmed.offset > 0) {
+            form = colonTrimmed.form;
+            s += colonTrimmed.offset;
+          }
+          if (isProseWithNumber(form)) {
+            const trimmed = trimSentenceTail(form);
+            if (trimmed !== form) {
+              e = s + trimmed.length;
+              form = trimmed;
+            }
+          }
+        }
+        if (form !== rawForm && (!isDisplayableAlnumCode(form) || !hasMinAlnumLength(form))) return;
+        if (
+          isCueOnlyPhrase(form) ||
+          isCompactDuration(form) ||
+          isProseWithNumber(form) ||
+          hasNumericOtpWithProse(form, numbers)
+        ) {
+          return;
+        }
+        rawHits.push({ form, start: s, end: e });
+      };
+      collectMetaAlnumForms(window, (form, start, end) => pushHit(form, start, end));
+      const { normalized, map } = nfkcWithSourceMap(window);
+      if (normalized !== window) {
+        collectMetaAlnumForms(normalized, (_form, start, end) => {
+          const sourceStart = map[start]!;
+          const sourceEnd = end < normalized.length ? map[end]! : window.length;
+          pushHit(window.slice(sourceStart, sourceEnd), sourceStart, sourceEnd);
+        });
+      }
+      // O(N) interval containment: suppress continuous sub-fragments contained
+      // inside an accepted delimited candidate in the same window.
+      const delimitedSpans = [
+        ...rawHits.filter(
+          (h) => h.form.split(DELIMITED_PART_SPLIT_RE).filter(Boolean).length >= 2,
+        ),
+        ...rejectedDelimitedSpans,
+      ];
+      for (const hit of rawHits) {
+        const isDelimited = hit.form.split(DELIMITED_PART_SPLIT_RE).filter(Boolean).length >= 2;
+        if (
+          !isDelimited &&
+          delimitedSpans.some((d) => hit.start >= d.start && hit.end <= d.end && (hit.start > d.start || hit.end < d.end))
+        ) {
+          continue;
+        }
+        if (!seen.has(hit.form)) {
+          seen.add(hit.form);
+          accepted.push(hit.form);
+        }
+      }
+    }
+  }
+  return accepted;
+}
+
+export function extractOtp(text: string, html?: string): OtpExtraction {
+  const plainText = text.trim();
+  const htmlText = html ? htmlToText(html) : '';
+  const distinctParts = plainText && htmlText && plainText === htmlText
+    ? [plainText]
+    : [plainText, htmlText].filter(Boolean);
+  const effectiveText = distinctParts.join('\n');
+  const { codes, links } = extractNumericOtp(effectiveText, html);
+  // Replace bare URLs with length-preserving newlines so URL path segments
+  // are excluded and single-char space matchers cannot bridge across a URL.
+  // Replace sentence-ending ". " with length-preserving ".\n" + spaces so
+  // the 160-char cue window distance is never compressed.
+  const prepareForAlnum = (value: string) => {
+    const spans = [...bareUrlSpans(value)];
+    let stripped = value;
+    if (spans.length) {
+      let out = '';
+      let cursor = 0;
+      for (const span of spans) {
+        out += value.slice(cursor, span.start) + '\n'.repeat(span.end - span.start);
+        cursor = span.end;
+      }
+      stripped = out + value.slice(cursor);
+    }
+    return stripped.replace(SENTENCE_BREAK_AFTER_ALNUM, (m, dot: string) =>
+      dot + '\n' + ' '.repeat(Math.max(0, m.length - dot.length - 1)),
+    );
+  };
+  const preparedTexts = distinctParts.map(prepareForAlnum);
+  if (distinctParts.length > 1) preparedTexts.unshift(prepareForAlnum(effectiveText));
+  const extra = collectBodyAlnumCandidates(preparedTexts, new Set(codes));
+  return { codes: [...codes, ...extra], links };
 }
 
 /** All body links for the human UI, independent of OTP intent matching. */
