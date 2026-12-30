@@ -55,8 +55,8 @@ describe('security.md ↔ TOOL_TIER_SPEC parity', () => {
       throw new Error(parts.join('；'));
     }
 
-    expect(docNames.size).toBe(25);
-    expect(specNames.size).toBe(25);
+    expect(docNames.size).toBe(26);
+    expect(specNames.size).toBe(26);
     expect(docNames.size).toBe(specNames.size);
 
     for (const name of docNames) {
