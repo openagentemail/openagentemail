@@ -1530,6 +1530,7 @@ export function mailEventInputFromDetail(
     securityCodes: detail.otp.codes,
     links: detail.otp.links,
     autoSubmitted: detail.autoSubmitted ?? null,
+    rfc822MessageId: detail.messageId ?? null,
   };
 }
 
@@ -1597,6 +1598,9 @@ export function formatMailPayload(
     // 元数据档与预览档都带有界值；不进入溢出丢弃顺序，也不附原始头。
     autoSubmitted: input.autoSubmitted ?? null,
   };
+  if (input.rfc822MessageId) {
+    data.rfc822MessageId = input.rfc822MessageId;
+  }
 
   if (isPreview) {
     if (input.textPreview !== undefined) {

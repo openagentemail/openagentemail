@@ -266,6 +266,7 @@ export function createWebhookSink(watermark: SinkWatermark = {}): EventSink {
           securityCodes,
           links,
           autoSubmitted,
+          rfc822MessageId: boundedRfc822MessageId,
         };
 
         const eventId = `evt_${randomUUID()}`;
