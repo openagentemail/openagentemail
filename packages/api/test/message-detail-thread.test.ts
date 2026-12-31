@@ -211,7 +211,7 @@ describe('toDetail 线程字段', () => {
     expect(detailThreadFields({ messageId: 1, references: null })).toEqual({});
   });
 
-  test('webhook 载荷仍用 IMAP UID，不带这两项', async () => {
+  test('webhook 载荷仍用 IMAP UID，并带上 RFC Message-ID，不带 references', async () => {
     const rfcId = '<rfc-thread@example.com>';
     const refId = '<rfc-ref@example.com>';
     const detail = await detailFrom(`Message-ID: ${rfcId}\r\nReferences: ${refId}\r\n`);
@@ -240,9 +240,9 @@ describe('toDetail 线程字段', () => {
         envelope,
         input,
       ).body;
-      const payload = JSON.parse(body) as { data: { messageId?: string } };
+      const payload = JSON.parse(body) as { data: { messageId?: string; rfc822MessageId?: string } };
       expect(payload.data.messageId).toBe('7');
-      expect(body).not.toContain('rfc-thread');
+      expect(payload.data.rfc822MessageId).toBe(rfcId);
       expect(body).not.toContain('rfc-ref');
     }
   });
