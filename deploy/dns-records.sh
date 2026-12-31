@@ -64,13 +64,19 @@ require_docker_data_access
 
 
 if [ "$JSON_OUTPUT" -eq 1 ]; then
+  case "$SERVER_IP" in
+    ''|*'<'*|*'>'*)
+      echo "ERROR: --json requires a real server IPv4 address." >&2
+      exit 1
+      ;;
+  esac
   python3 - "$DOMAIN" "$MAIL_HOST" "$SERVER_IP" "$DKIM_KEY_FILE" <<'PY'
 import json, sys, pathlib, re
 domain, mail_host, server_ip, key_file = sys.argv[1:5]
 dkim_value = None
 path = pathlib.Path(key_file)
 if path.is_file():
-    raw = path.read_text().replace("\n", "")
+    raw = "".join(path.read_text().split())
     raw = re.sub(r"^[^(]*\(\s*", "", raw)
     raw = re.sub(r"\)[^)]*$", "", raw)
     raw = raw.replace(chr(34), "")
@@ -81,7 +87,7 @@ records = [
   {"type": "TXT", "name": domain + ".", "value": "v=spf1 mx ~all", "required": True, "purpose": "SPF"},
   {"type": "TXT", "name": "mail._domainkey." + domain + ".", "value": dkim_value, "required": True, "purpose": "DKIM", "generated": dkim_value is not None},
   {"type": "TXT", "name": "_dmarc." + domain + ".", "value": "v=DMARC1; p=quarantine; rua=mailto:postmaster@" + domain, "required": True, "purpose": "DMARC"},
-  {"type": "PTR", "name": server_ip, "value": mail_host, "required": False, "purpose": "reverse DNS at the VPS host"},
+  {"type": "PTR", "name": server_ip, "value": mail_host, "required": True, "purpose": "reverse DNS at the VPS host"},
 ]
 print(json.dumps({
   "domain": domain,
