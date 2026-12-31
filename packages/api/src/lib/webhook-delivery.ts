@@ -1679,6 +1679,11 @@ export function formatMailPayload(
     if (fits()) return { body: JSON.stringify(payload), sensitive };
   }
 
+  if (data.rfc822MessageId !== undefined) {
+    delete data.rfc822MessageId;
+    if (fits()) return { body: JSON.stringify(payload), sensitive };
+  }
+
   // If still does not fit, delivery fails closed (§6.6)
   throw new Error('payload_too_large');
 }
