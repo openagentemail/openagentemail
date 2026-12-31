@@ -246,4 +246,29 @@ describe('toDetail 线程字段', () => {
       expect(body).not.toContain('rfc-ref');
     }
   });
+
+  test('重投优先使用投递日志里的 RFC Message-ID，即使详情已过滤超长 id', async () => {
+    const stored = '<' + 'a'.repeat(260) + '@example.com>';
+    const detail = await detailFrom('Message-ID: ' + stored + '\r\n');
+    expect(detail.messageId).toBeUndefined();
+    const input = mailEventInputFromDetail(detail, {
+      address: 'bob@test.example',
+      messageId: detail.id,
+      uidValidity: 17,
+      sizeBytes: 40,
+      hasAttachments: false,
+      unread: true,
+      rfc822MessageId: stored,
+    });
+    expect(input.rfc822MessageId).toBe(stored);
+    const fallback = mailEventInputFromDetail(detail, {
+      address: 'bob@test.example',
+      messageId: detail.id,
+      uidValidity: 17,
+      sizeBytes: 40,
+      hasAttachments: false,
+      unread: true,
+    });
+    expect(fallback.rfc822MessageId).toBeNull();
+  });
 });

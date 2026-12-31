@@ -1509,6 +1509,8 @@ export function mailEventInputFromDetail(
     sizeBytes: number;
     hasAttachments: boolean;
     unread: boolean;
+    /** Stored RFC Message-ID from the delivery log. Replay and startup reconstruction prefer it so the detail view's 250-character filter cannot drop the identifier for the same event. */
+    rfc822MessageId?: string | null;
   },
 ): MailEventInput {
   return {
@@ -1531,6 +1533,11 @@ export function mailEventInputFromDetail(
     links: detail.otp.links,
     autoSubmitted: detail.autoSubmitted ?? null,
     rfc822MessageId: (() => {
+      const stored = fields.rfc822MessageId;
+      if (typeof stored === 'string' && stored.trim()) {
+        const trimmed = stored.trim();
+        return Buffer.byteLength(trimmed, 'utf8') <= 512 ? trimmed : null;
+      }
       if (!detail.messageId) return null;
       const trimmed = String(detail.messageId).trim();
       return Buffer.byteLength(trimmed, 'utf8') <= 512 ? trimmed : null;
@@ -3182,6 +3189,7 @@ export async function redeliverWebhookDelivery(deliveryId: string): Promise<{
           sizeBytes,
           hasAttachments,
           unread,
+          rfc822MessageId: original.rfc822MessageId,
         }),
       );
   } else {
@@ -3568,6 +3576,7 @@ export async function reconstructPendingDeliveriesAtBoot(
               sizeBytes,
               hasAttachments,
               unread,
+              rfc822MessageId: latest.rfc822MessageId,
             }),
           );
       } else {
