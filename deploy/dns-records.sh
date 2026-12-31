@@ -64,12 +64,10 @@ require_docker_data_access
 
 
 if [ "$JSON_OUTPUT" -eq 1 ]; then
-  case "$SERVER_IP" in
-    ''|*'<'*|*'>'*)
-      echo "ERROR: --json requires a real server IPv4 address." >&2
-      exit 1
-      ;;
-  esac
+  if ! python3 -c 'import ipaddress,sys; ipaddress.IPv4Address(sys.argv[1])' "$SERVER_IP" >/dev/null 2>&1; then
+    echo "ERROR: --json requires a real server IPv4 address." >&2
+    exit 1
+  fi
   python3 - "$DOMAIN" "$MAIL_HOST" "$SERVER_IP" "$DKIM_KEY_FILE" <<'PY'
 import json, sys, pathlib, re
 domain, mail_host, server_ip, key_file = sys.argv[1:5]
@@ -80,7 +78,7 @@ if path.is_file():
     raw = re.sub(r"^[^(]*\(\s*", "", raw)
     raw = re.sub(r"\)[^)]*$", "", raw)
     raw = raw.replace(chr(34), "")
-    dkim_value = raw.strip()
+    dkim_value = raw.strip() or None
 records = [
   {"type": "A", "name": mail_host + ".", "value": server_ip, "required": True},
   {"type": "MX", "name": domain + ".", "value": "10 " + mail_host + ".", "required": True},
