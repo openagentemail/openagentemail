@@ -17,6 +17,7 @@ const { config } = await import('../src/lib/config.ts');
 const { createIdentity } = await import('../src/lib/identities.ts');
 const { putAccessTokenForTests, resetOAuthStoreCacheForTests } = await import('../src/lib/oauth-store.ts');
 const { resolveResourceUri } = await import('../src/lib/oauth-url.ts');
+const { TOOL_TIER_SPEC } = await import('../src/lib/tool-tiers.ts');
 
 let dataDir = '';
 let app: ReturnType<typeof createApp>;
@@ -110,8 +111,7 @@ describe('critical MCP tools reject OAuth on their REST routes', () => {
   ];
 
   test('each critical tool maps to a REST route that returns 403 for an OAuth token', async () => {
-    const toolsSource = await Bun.file(new URL('../src/mcp/tools.ts', import.meta.url)).text();
-    const critical = [...toolsSource.matchAll(/tier\("([^"]+)", "critical"\)/g)].map((m) => m[1]);
+    const critical = Object.entries(TOOL_TIER_SPEC).filter(([, tier]) => tier === 'critical').map(([name]) => name);
     expect(critical.sort()).toEqual(cases.map((c) => c.tool).sort());
     for (const item of cases) {
       const extra = 'headers' in item.init ? item.init.headers : {};
