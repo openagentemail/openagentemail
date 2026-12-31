@@ -1530,7 +1530,11 @@ export function mailEventInputFromDetail(
     securityCodes: detail.otp.codes,
     links: detail.otp.links,
     autoSubmitted: detail.autoSubmitted ?? null,
-    rfc822MessageId: detail.messageId ?? null,
+    rfc822MessageId: (() => {
+      if (!detail.messageId) return null;
+      const trimmed = String(detail.messageId).trim();
+      return Buffer.byteLength(trimmed, 'utf8') <= 512 ? trimmed : null;
+    })(),
   };
 }
 
