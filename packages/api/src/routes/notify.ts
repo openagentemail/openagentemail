@@ -1,7 +1,7 @@
 import { Hono } from 'hono';
 import type { Context } from 'hono';
 import { z } from 'zod';
-import { getAuth } from '../lib/auth.ts';
+import { getAttribution, getAuth } from '../lib/auth.ts';
 import { config, normalizeUrl } from '../lib/config.ts';
 import { findIdentity, listIdentities, type Identity } from '../lib/identities.ts';
 import {
@@ -331,6 +331,11 @@ export function createNotifyRoutes(options: NotifyRouteOptions = {}) {
       }
     })
     .post('/verify', async (c) => {
+      // OAuth access tokens act as the parent identity on /v1, but notify_verify is critical
+      // and MCP already denies OAuth by default. Keep the REST route aligned.
+      if (getAttribution(c)?.kind === 'oauth') {
+        return c.json({ error: 'forbidden: oauth tokens may not verify notifications' }, 403);
+      }
       const allowed = requireUserNotifyPermission(c, find);
       if (allowed instanceof Response) return allowed;
       const limit = checkNotifyUserLimit(allowed.actor, config.ntfy.notifyRateLimit);
