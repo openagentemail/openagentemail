@@ -1,0 +1,109 @@
+process.env.DOMAIN = 'test.example';
+process.env.API_KEYS = 'test-key';
+process.env.IMAP_USER = 'agent@test.example';
+process.env.IMAP_PASS = 'test-only';
+process.env.SMTP_USER = 'agent@test.example';
+process.env.SMTP_PASS = 'test-only';
+process.env.TASK_SIGNING_SECRET = '01234567890123456789012345678901';
+process.env.WEBHOOK_SIGNING_SECRET = '01234567890123456789012345678901';
+
+import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { join } from 'node:path';
+import { tmpdir } from 'node:os';
+
+const { createApp } = await import('../src/app.ts');
+const { config } = await import('../src/lib/config.ts');
+const { createIdentity } = await import('../src/lib/identities.ts');
+const { putAccessTokenForTests, resetOAuthStoreCacheForTests } = await import('../src/lib/oauth-store.ts');
+
+let dataDir = '';
+let app: ReturnType<typeof createApp>;
+let identityToken = '';
+let oauthToken = '';
+
+beforeEach(() => {
+  dataDir = mkdtempSync(join(tmpdir(), 'oae-notify-oauth-'));
+  process.env.DATA_DIR = dataDir;
+  const created = createIdentity({ localpart: 'alice', domain: 'test.example', canNotifyUser: true });
+  identityToken = created?.token ?? '';
+  resetOAuthStoreCacheForTests();
+  oauthToken = 'oa_access_test_oauth_32bytes_pad!';
+  putAccessTokenForTests({
+    token: oauthToken,
+    grantId: 'g-test-oauth',
+    address: 'alice@test.example',
+    aud: 'http://localhost/mcp',
+    expiresAt: Date.now() + 3600_000,
+    ensureGrant: { clientId: 'https://client.example/cb', clientName: 'Test Client' },
+  });
+  (config.webhooks as any).enabled = true;
+  app = createApp();
+});
+
+afterEach(() => {
+  rmSync(dataDir, { recursive: true, force: true });
+});
+
+describe('POST /v1/notify/verify OAuth denial', () => {
+  test('OAuth access token is rejected with 403 even when the identity may notify the user', async () => {
+    const res = await app.request('/v1/notify/verify', {
+      method: 'POST',
+      headers: { Authorization: 'Bearer ' + oauthToken },
+    });
+    expect(res.status).toBe(403);
+    expect(await res.json()).toEqual({ error: 'forbidden: oauth tokens may not verify notifications' });
+  });
+
+  test('the identity token itself is not rejected as an OAuth token', async () => {
+    const res = await app.request('/v1/notify/verify', {
+      method: 'POST',
+      headers: { Authorization: 'Bearer ' + identityToken },
+    });
+    const body = await res.json() as { error?: string };
+    expect(body.error).not.toBe('forbidden: oauth tokens may not verify notifications');
+  });
+});
+
+describe('critical MCP tools reject OAuth on their REST routes', () => {
+  const cases = [
+    {
+      tool: 'notify_verify',
+      path: '/v1/notify/verify',
+      init: { method: 'POST' },
+    },
+    {
+      tool: 'mail_webhook_create',
+      path: '/v1/webhooks',
+      init: {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          url: 'https://consumer.example/hook',
+          address: 'alice@test.example',
+          events: ['mail.received'],
+        }),
+      },
+    },
+    {
+      tool: 'mail_new_identity',
+      path: '/v1/identities',
+      init: {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ localpart: 'child' }),
+      },
+    },
+  ] as const;
+
+  test('each critical tool maps to a REST route that returns 403 for an OAuth token', async () => {
+    const toolsSource = await Bun.file(new URL('../src/mcp/tools.ts', import.meta.url)).text();
+    const critical = [...toolsSource.matchAll(/tier\("([^"]+)", "critical"\)/g)].map((m) => m[1]);
+    expect(critical.sort()).toEqual(cases.map((c) => c.tool).sort());
+    for (const item of cases) {
+      const headers = { Authorization: 'Bearer ' + oauthToken, ...(item.init.headers ?? {}) };
+      const res = await app.request(item.path, { ...item.init, headers });
+      expect(res.status, item.tool).toBe(403);
+    }
+  });
+});
