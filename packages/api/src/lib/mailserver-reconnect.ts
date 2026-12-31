@@ -74,7 +74,12 @@ export async function resolveFreshMailserverHost(hostname: string): Promise<stri
     // Docker's embedded DNS normally has an A record; try IPv6 before surfacing DNS failure.
   }
   const addresses = await resolve6(hostname);
-  if (!addresses[0]) throw new Error(`DNS returned no addresses for ${hostname}`);
+  if (!addresses[0]) {
+    // Empty DNS answers are local failures: quota is refunded only when code is set.
+    const err = new Error(`DNS returned no addresses for ${hostname}`) as NodeJS.ErrnoException;
+    err.code = 'ENODATA';
+    throw err;
+  }
   return addresses[0];
 }
 
