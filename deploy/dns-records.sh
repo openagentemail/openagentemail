@@ -74,10 +74,14 @@ domain, mail_host, server_ip, key_file = sys.argv[1:5]
 dkim_value = None
 path = pathlib.Path(key_file)
 if path.is_file():
-    raw = "".join(path.read_text().split())
-    raw = re.sub(r"^[^(]*\(\s*", "", raw)
-    raw = re.sub(r"\)[^)]*$", "", raw)
-    raw = raw.replace(chr(34), "")
+    text = path.read_text()
+    chunks = re.findall(r'"([^"]*)"', text)
+    if chunks:
+        raw = "".join("".join(chunk.split()) for chunk in chunks)
+    else:
+        raw = "".join(text.split())
+        raw = re.sub(r"^[^(]*\(\s*", "", raw)
+        raw = re.sub(r"\)[^)]*$", "", raw)
     dkim_value = raw.strip() or None
 records = [
   {"type": "A", "name": mail_host + ".", "value": server_ip, "required": True},
