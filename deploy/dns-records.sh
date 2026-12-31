@@ -77,7 +77,7 @@ if path.is_file():
     text = path.read_text()
     chunks = re.findall(r'"([^"]*)"', text)
     if chunks:
-        raw = "".join("".join(chunk.split()) for chunk in chunks)
+        raw = "".join(chunk.strip() for chunk in chunks)
     else:
         raw = "".join(text.split())
         raw = re.sub(r"^[^(]*\(\s*", "", raw)
