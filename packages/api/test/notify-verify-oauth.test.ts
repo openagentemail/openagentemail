@@ -16,6 +16,7 @@ const { createApp } = await import('../src/app.ts');
 const { config } = await import('../src/lib/config.ts');
 const { createIdentity } = await import('../src/lib/identities.ts');
 const { putAccessTokenForTests, resetOAuthStoreCacheForTests } = await import('../src/lib/oauth-store.ts');
+const { resolveResourceUri } = await import('../src/lib/oauth-url.ts');
 
 let dataDir = '';
 let app: ReturnType<typeof createApp>;
@@ -34,7 +35,7 @@ beforeEach(() => {
     token: oauthToken,
     grantId: 'g-test-oauth',
     address: 'alice@test.example',
-    aud: 'http://localhost/mcp',
+    aud: resolveResourceUri('http://localhost'),
     expiresAt: Date.now() + 3600_000,
     ensureGrant: { clientId: 'https://client.example/cb', clientName: 'Test Client' },
   });
@@ -108,6 +109,13 @@ describe('critical MCP tools reject OAuth on their REST routes', () => {
       const headers = { Authorization: 'Bearer ' + oauthToken, ...extra };
       const res = await app.request(item.path, { ...item.init, headers });
       expect(res.status, item.tool).toBe(403);
+      const body = await res.json() as { error?: string };
+      const expected: Record<string, string> = {
+        notify_verify: 'forbidden: oauth tokens may not verify notifications',
+        mail_webhook_create: 'forbidden: oauth tokens may not mutate webhook subscriptions',
+        mail_new_identity: 'forbidden: child identity creation requires direct identity credentials',
+      };
+      expect(body.error, item.tool).toBe(expected[item.tool]);
     }
   });
 });
