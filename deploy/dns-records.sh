@@ -22,6 +22,11 @@ set -a; # shellcheck disable=SC1091
 : "${DOMAIN:?DOMAIN is not set in .env}"
 
 # ── server IP: argument, or prompt ──────────────────────────────────────────
+JSON_OUTPUT=0
+if [ "${1:-}" = "--json" ]; then
+  JSON_OUTPUT=1
+  shift
+fi
 SERVER_IP="${1:-}"
 if [ -z "$SERVER_IP" ]; then
   if [ -t 0 ]; then
@@ -56,6 +61,40 @@ require_docker_data_access() {
 }
 
 require_docker_data_access
+
+
+if [ "$JSON_OUTPUT" -eq 1 ]; then
+  python3 - "$DOMAIN" "$MAIL_HOST" "$SERVER_IP" "$DKIM_KEY_FILE" <<'PY'
+import json, sys, pathlib, re
+domain, mail_host, server_ip, key_file = sys.argv[1:5]
+dkim_value = None
+path = pathlib.Path(key_file)
+if path.is_file():
+    raw = path.read_text().replace("\n", "")
+    raw = re.sub(r"^[^(]*\(\s*", "", raw)
+    raw = re.sub(r"\)[^)]*$", "", raw)
+    raw = raw.replace(chr(34), "")
+    dkim_value = raw.strip()
+records = [
+  {"type": "A", "name": mail_host + ".", "value": server_ip, "required": True},
+  {"type": "MX", "name": domain + ".", "value": "10 " + mail_host + ".", "required": True},
+  {"type": "TXT", "name": domain + ".", "value": "v=spf1 mx ~all", "required": True, "purpose": "SPF"},
+  {"type": "TXT", "name": "mail._domainkey." + domain + ".", "value": dkim_value, "required": True, "purpose": "DKIM", "generated": dkim_value is not None},
+  {"type": "TXT", "name": "_dmarc." + domain + ".", "value": "v=DMARC1; p=quarantine; rua=mailto:postmaster@" + domain, "required": True, "purpose": "DMARC"},
+  {"type": "PTR", "name": server_ip, "value": mail_host, "required": False, "purpose": "reverse DNS at the VPS host"},
+]
+print(json.dumps({
+  "domain": domain,
+  "records": records,
+  "rules": [
+    "If an SPF TXT record already exists, merge this policy into it instead of adding a second SPF record.",
+    "Ask a person before adding or replacing an MX record.",
+    "After publishing, verify the records with deploy/doctor.sh.",
+  ],
+}, ensure_ascii=False, indent=2))
+PY
+  exit 0
+fi
 
 cat <<EOF
 
