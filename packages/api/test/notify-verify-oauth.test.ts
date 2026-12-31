@@ -22,11 +22,16 @@ let dataDir = '';
 let app: ReturnType<typeof createApp>;
 let identityToken = '';
 let oauthToken = '';
+const originalDataDir = config.dataDir;
+const originalDataDirEnv = process.env.DATA_DIR;
+const originalWebhooksEnabled = config.webhooks.enabled;
+const originalNtfyEnabled = config.ntfy.enabled;
 
 beforeEach(() => {
   dataDir = mkdtempSync(join(tmpdir(), 'oae-notify-oauth-'));
   process.env.DATA_DIR = dataDir;
   (config as any).dataDir = dataDir;
+  (config.ntfy as { enabled: boolean }).enabled = false;
   const created = createIdentity({ localpart: 'alice', domain: 'test.example', canNotifyUser: true });
   identityToken = created?.token ?? '';
   resetOAuthStoreCacheForTests();
@@ -44,6 +49,11 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  (config as any).dataDir = originalDataDir;
+  if (originalDataDirEnv === undefined) delete process.env.DATA_DIR;
+  else process.env.DATA_DIR = originalDataDirEnv;
+  (config.webhooks as any).enabled = originalWebhooksEnabled;
+  (config.ntfy as { enabled: boolean }).enabled = originalNtfyEnabled;
   rmSync(dataDir, { recursive: true, force: true });
 });
 
@@ -63,9 +73,8 @@ describe('POST /v1/notify/verify OAuth denial', () => {
       headers: { Authorization: 'Bearer ' + identityToken },
     });
     const body = await res.json() as { error?: string };
-    expect(res.status).not.toBe(401);
-    expect(res.status).not.toBe(403);
-    expect(body.error).not.toBe('forbidden: oauth tokens may not verify notifications');
+    expect(res.status).toBe(503);
+    expect(body.error).toBe('notifications_disabled');
   });
 });
 
