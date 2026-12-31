@@ -25,6 +25,7 @@ let oauthToken = '';
 beforeEach(() => {
   dataDir = mkdtempSync(join(tmpdir(), 'oae-notify-oauth-'));
   process.env.DATA_DIR = dataDir;
+  (config as any).dataDir = dataDir;
   const created = createIdentity({ localpart: 'alice', domain: 'test.example', canNotifyUser: true });
   identityToken = created?.token ?? '';
   resetOAuthStoreCacheForTests();
@@ -61,6 +62,8 @@ describe('POST /v1/notify/verify OAuth denial', () => {
       headers: { Authorization: 'Bearer ' + identityToken },
     });
     const body = await res.json() as { error?: string };
+    expect(res.status).not.toBe(401);
+    expect(res.status).not.toBe(403);
     expect(body.error).not.toBe('forbidden: oauth tokens may not verify notifications');
   });
 });
@@ -94,14 +97,15 @@ describe('critical MCP tools reject OAuth on their REST routes', () => {
         body: JSON.stringify({ localpart: 'child' }),
       },
     },
-  ] as const;
+  ];
 
   test('each critical tool maps to a REST route that returns 403 for an OAuth token', async () => {
     const toolsSource = await Bun.file(new URL('../src/mcp/tools.ts', import.meta.url)).text();
     const critical = [...toolsSource.matchAll(/tier\("([^"]+)", "critical"\)/g)].map((m) => m[1]);
     expect(critical.sort()).toEqual(cases.map((c) => c.tool).sort());
     for (const item of cases) {
-      const headers = { Authorization: 'Bearer ' + oauthToken, ...(item.init.headers ?? {}) };
+      const extra = 'headers' in item.init ? item.init.headers : {};
+      const headers = { Authorization: 'Bearer ' + oauthToken, ...extra };
       const res = await app.request(item.path, { ...item.init, headers });
       expect(res.status, item.tool).toBe(403);
     }
