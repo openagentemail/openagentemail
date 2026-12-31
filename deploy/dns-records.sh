@@ -64,6 +64,10 @@ require_docker_data_access
 
 
 if [ "$JSON_OUTPUT" -eq 1 ]; then
+  if ! command -v python3 >/dev/null 2>&1; then
+    echo "ERROR: --json requires python3." >&2
+    exit 1
+  fi
   if ! python3 -c 'import ipaddress,sys; ipaddress.IPv4Address(sys.argv[1])' "$SERVER_IP" >/dev/null 2>&1; then
     echo "ERROR: --json requires a real server IPv4 address." >&2
     exit 1
@@ -77,12 +81,16 @@ if path.is_file():
     text = path.read_text()
     chunks = re.findall(r'"([^"]*)"', text)
     if chunks:
-        raw = "".join(chunk.strip() for chunk in chunks)
+        raw = "".join(chunks)
     else:
         raw = "".join(text.split())
         raw = re.sub(r"^[^(]*\(\s*", "", raw)
         raw = re.sub(r"\)[^)]*$", "", raw)
     dkim_value = raw.strip() or None
+    if dkim_value is not None:
+        key = re.search(r'(?:^|;)\s*p=([^;\s]*)', dkim_value)
+        if key is None or not key.group(1):
+            dkim_value = None
 records = [
   {"type": "A", "name": mail_host + ".", "value": server_ip, "required": True},
   {"type": "MX", "name": domain + ".", "value": "10 " + mail_host + ".", "required": True},
